@@ -1,7 +1,8 @@
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+#[cfg(all(unix, test))]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -86,6 +87,42 @@ impl From<TargetTlsProfileArg> for TargetTlsProfile {
 }
 
 #[derive(Debug, clap::Args)]
+struct TunArgs {
+    #[arg(
+        long,
+        required_unless_present = "resource_file",
+        conflicts_with = "resource_file"
+    )]
+    session_file: Option<PathBuf>,
+    /// Preview a saved clientResource without logging in or connecting a node.
+    #[arg(long, conflicts_with = "apply")]
+    resource_file: Option<PathBuf>,
+    /// Install the previewed split routes and run the TUN (requires admin).
+    #[arg(long)]
+    apply: bool,
+    /// Required when IP resources span multiple node groups.
+    #[arg(long)]
+    node_group: Option<String>,
+    /// Narrow the server's IP resources to these CIDRs; never adds permission.
+    #[arg(long, value_delimiter = ',')]
+    include: Vec<hermes_tun::Ipv4Net>,
+    /// Preserve additional proxy endpoints or networks on their current path.
+    #[arg(long, value_delimiter = ',')]
+    exclude: Vec<hermes_tun::Ipv4Net>,
+    #[arg(long)]
+    insecure_node_tls: bool,
+    #[arg(long)]
+    bind_interface: Option<String>,
+    #[arg(long)]
+    bind_address: Option<std::net::IpAddr>,
+    #[arg(long, default_value_t = 1400, value_parser = clap::value_parser!(u16).range(576..=1400))]
+    mtu: u16,
+    /// Automatically stop and release routes after a bounded trial.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    run_seconds: Option<u64>,
+}
+
+#[derive(Debug, clap::Args)]
 struct ServeArgs {
     #[arg(long)]
     session_file: PathBuf,
@@ -118,6 +155,10 @@ struct ServeArgs {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Preview or activate an IPv4 split TUN; preserves default route and DNS.
+    Tun(TunArgs),
+    #[command(hide = true)]
+    TunWatchdog,
     /// Serve local proxies from an authenticated session; reload changed credentials.
     Serve(ServeArgs),
     /// Fetch authentication methods without logging in.
@@ -735,6 +776,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    if matches!(cli.command, Command::TunWatchdog) {
+        hermes_tun::watchdog().await?;
+        return Ok(());
+    }
     let endpoint = GatewayEndpoint::new(cli.host, cli.port)?;
     let tls_policy = if cli.insecure_tls {
         TlsPolicy::DangerousAcceptInvalidCertificates
@@ -748,6 +793,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             local_address: args.bind_address,
             interface: args.bind_interface.clone(),
         },
+        Command::Tun(args) => hermes_transport::UnderlayOptions {
+            local_address: args.bind_address,
+            interface: args.bind_interface.clone(),
+        },
         _ => hermes_transport::UnderlayOptions::default(),
     };
     let transport_config = ReqwestTransportConfig {
@@ -755,9 +804,26 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         timeout: http_timeout,
         max_response_body,
     };
-    let transport = Arc::new(ReqwestTransport::new_with_underlay(
+    let gateway_pins = if matches!(
+        cli.command,
+        Command::Tun(TunArgs {
+            resource_file: None,
+            ..
+        })
+    ) {
+        vec![(
+            endpoint.host().to_owned(),
+            tokio::net::lookup_host((endpoint.host(), endpoint.port()))
+                .await?
+                .collect(),
+        )]
+    } else {
+        vec![]
+    };
+    let transport = Arc::new(ReqwestTransport::new_with_pinned_underlay(
         &transport_config,
         &underlay_options,
+        &gateway_pins,
     )?);
     info!(
         event = "probe.transport_ready",
@@ -767,6 +833,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let client = Arc::new(AuthClient::new(endpoint.clone(), transport.clone()));
 
     match cli.command {
+        Command::Tun(args) => {
+            run_tun(
+                client,
+                transport,
+                &endpoint,
+                args,
+                underlay_options,
+                &gateway_pins,
+            )
+            .await?
+        }
+        Command::TunWatchdog => unreachable!("watchdog handled before transport setup"),
         Command::Serve(args) => {
             let initial_session_file = session_fingerprint(&args.session_file).ok();
             let session =
@@ -2325,6 +2403,153 @@ struct HttpProbeStats {
 fn session_fingerprint(path: &Path) -> std::io::Result<(SystemTime, u64)> {
     let metadata = std::fs::metadata(path)?;
     Ok((metadata.modified()?, metadata.len()))
+}
+
+async fn run_tun(
+    auth: Arc<AuthClient>,
+    transport: Arc<ReqwestTransport>,
+    endpoint: &GatewayEndpoint,
+    args: TunArgs,
+    underlay: hermes_transport::UnderlayOptions,
+    gateway_pins: &[(String, Vec<std::net::SocketAddr>)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let baseline = hermes_tun::NetworkState::read(None).await?;
+    let session = if let Some(path) = args.session_file.as_deref() {
+        Some(restore_session(&auth, &transport, endpoint, path).await?)
+    } else {
+        None
+    };
+    let resources = if let Some(path) = args.resource_file {
+        atrust_auth::ClientResources::from_json_bytes(&std::fs::read(path)?)?
+    } else {
+        auth.client_resource(
+            &session
+                .as_ref()
+                .ok_or("--session-file is required")?
+                .configuration,
+        )
+        .await?
+    };
+    let mut groups: Vec<_> = resources
+        .ip_resources
+        .iter()
+        .map(|r| r.node_group_id.clone())
+        .collect();
+    groups.sort();
+    groups.dedup();
+    let group = match args.node_group {
+        Some(group) if groups.contains(&group) => group,
+        Some(_) => return Err("--node-group has no IP resources".into()),
+        None if groups.len() == 1 => groups[0].clone(),
+        _ => {
+            return Err(format!(
+                "select --node-group from the advertised IP resource groups: {groups:?}"
+            )
+            .into());
+        }
+    };
+    let mut exclusions = baseline.exclusions();
+    exclusions.extend(args.exclude);
+    for (_, addresses) in gateway_pins {
+        exclusions.extend(addresses.iter().filter_map(|a| match a.ip() {
+            std::net::IpAddr::V4(ip) => Some(hermes_tun::Ipv4Net::from(ip)),
+            _ => None,
+        }));
+    }
+    let mut nodes = Vec::new();
+    for (node_group, node) in resources.all_nodes(endpoint) {
+        if node_group != group {
+            continue;
+        }
+        // Offline previews protect literal endpoints. Live mode freezes all
+        // DNS results before activation and gives the runtime only these IPs.
+        let addresses = if session.is_some() {
+            tokio::net::lookup_host((node.host.as_str(), node.port))
+                .await?
+                .collect::<Vec<_>>()
+        } else {
+            node.as_socket_addr().into_iter().collect()
+        };
+        for address in addresses {
+            if let std::net::IpAddr::V4(ip) = address.ip() {
+                exclusions.push(hermes_tun::Ipv4Net::from(ip));
+            }
+            nodes.push(address);
+        }
+    }
+    nodes.sort();
+    nodes.dedup();
+    let plan = hermes_tun::plan_routes(&resources, &group, &args.include, &exclusions)?;
+    println!("{}", serde_json::to_string_pretty(&plan)?);
+    eprintln!(
+        "IPv4 IP resources only. Domain-only resources need explicit proxy/DNS integration; system DNS and Fake IP pools are preserved."
+    );
+    if baseline.policy_routing {
+        eprintln!(
+            "Nonstandard Linux policy routing detected: automatic activation is disabled to protect existing VPN/transparent proxy rules."
+        );
+    }
+    if !args.apply {
+        eprintln!("Preview only. No TUN, node session or routes created. Use --apply to activate.");
+        return Ok(());
+    }
+    if baseline.policy_routing {
+        return Err(
+            "automatic TUN activation refused because Linux policy routing is nonstandard".into(),
+        );
+    }
+    if nodes.is_empty() || plan.routes.is_empty() {
+        return Err("no usable node endpoints or routes remain after exclusions".into());
+    }
+    let session = session.ok_or("--apply requires --session-file")?;
+    let node_tls = if args.insecure_node_tls {
+        TlsPolicy::DangerousAcceptInvalidCertificates
+    } else {
+        TlsPolicy::Verify
+    };
+    let config = atrust_client::AtrustClientConfig::new(endpoint.clone(), node_tls)
+        .with_underlay(Arc::new(hermes_tun::PinnedUnderlay::new(
+            nodes.clone(),
+            underlay,
+        )))
+        .with_node_group_endpoint_override(
+            &group,
+            Some(
+                nodes
+                    .iter()
+                    .map(|a| atrust_l3::L3NodeEndpoint::new(a.ip().to_string(), a.port()))
+                    .collect(),
+            ),
+        )
+        .with_node_refresh_interval(Duration::ZERO);
+    let runtime =
+        atrust_client::AtrustClient::start(auth, session.configuration, session.material, config)
+            .await?;
+    let result = async {
+        if runtime.resources().await.resources().as_ref() != &resources {
+            return Err("resources changed during preparation; rerun preview".into());
+        }
+        let l3 = runtime.connect_node_group(&group).await?;
+        exclusions.push(hermes_tun::Ipv4Net::from(l3.vip()));
+        let plan = hermes_tun::plan_routes(&resources, &group, &args.include, &exclusions)?;
+        hermes_tun::run(
+            runtime.clone(),
+            l3,
+            plan,
+            baseline,
+            hermes_tun::TunOptions {
+                name: format!("hermes-{}", random_hex(8)),
+                mtu: args.mtu,
+                run_for: args.run_seconds.map(Duration::from_secs),
+            },
+            proxy_shutdown_signal(),
+        )
+        .await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    runtime.shutdown().await;
+    result
 }
 
 async fn proxy_shutdown_signal() -> std::io::Result<()> {
@@ -4972,13 +5197,10 @@ fn write_compat_client_data(
     endpoint: &GatewayEndpoint,
     cookies: &[hermes_transport::GatewayCookie],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let file = hermes_transport::open_private_file(
+        path,
+        OpenOptions::new().create(true).truncate(true).write(true),
+    )?;
     let mut writer = BufWriter::new(file);
     let host = gateway_authority(endpoint);
     let value = json!({
@@ -5402,8 +5624,11 @@ mod tests {
         }];
 
         write_compat_client_data(&path, &endpoint, &cookies).unwrap();
-        let metadata = std::fs::metadata(&path).unwrap();
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["device_id"], "");

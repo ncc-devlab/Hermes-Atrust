@@ -6,7 +6,6 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -119,14 +118,9 @@ fn next_sequence(path: &Path) -> Result<u64, BrowserError> {
 /// file to `0600`. The trace holds live session cookies and credential bodies,
 /// so a group- or world-readable mode is never acceptable.
 fn open_trace_file(path: &Path) -> Result<File, BrowserError> {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(BrowserError::Trace)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(BrowserError::Trace)?;
+    let file =
+        hermes_transport::open_private_file(path, OpenOptions::new().create(true).append(true))
+            .map_err(BrowserError::Trace)?;
     Ok(file)
 }
 

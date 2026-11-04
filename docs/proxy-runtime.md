@@ -46,9 +46,9 @@ Fake IP 使用 `198.18.0.0/15`，同时受 TTL、会话和资源代际约束。�
 
 `AtrustStack::new(client)` 提供原生 TCP 和 L3 UDP。`with_l3_tcp(Arc<dyn NetworkStack>)` 接入宿主已有的 TCP/IP 栈。未提供时，要求 L3 的 TCP 资源返回 `Unsupported`，不忽略服务端路径偏好。
 
-`SystemUnderlay::update` 对下一次连接生效，已有连接保留旧绑定；宿主可在出口变化后请求重连。默认系统 DNS 仍由操作系统管理。接入 TUN 的宿主需保证自己的控制面、数据节点和主机名解析绕过 TUN，或注入带独立解析/路由能力的拨号器。当前没有自动网卡探测、TUN 安装或系统路由回滚。
+`SystemUnderlay::update` 对下一次连接生效，已有连接保留旧绑定；宿主可在出口变化后请求重连。默认系统 DNS 仍由操作系统管理。`tun` 子命令已通过独立 `hermes-tun` 接入原生网卡、资源分流和路由清理，详见 [TUN 模式说明](tun-mode.md)。
 
-工作区当前仍包含 Unix 专属会话文件与 CLI 代码；本轮仅在当前 Linux 环境验证，不宣称 Windows 全工作区可构建。
+工作区的会话、trace 和 CLI 文件操作已适配 Windows，凭据文件使用当前用户 SID 的受保护 ACL；Unix 保留 0600。整个工作区可进行 Windows 交叉编译和 Clippy 检查。原生 TUN 验证边界见上述说明。
 
 ## 验证
 

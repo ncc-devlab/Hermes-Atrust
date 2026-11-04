@@ -63,12 +63,17 @@ pub fn init(config: &LoggerConfig) -> Result<(), LoggerError> {
     match (config.format, file_writer) {
         (LogFormat::Compact, None) => tracing_subscriber::registry()
             .with(filter)
-            .with(fmt::layer().compact().with_ansi(config.ansi))
+            .with(
+                fmt::layer()
+                    .compact()
+                    .with_ansi(config.ansi)
+                    .with_writer(io::stderr),
+            )
             .try_init()
             .map_err(LoggerError::Install),
         (LogFormat::Json, None) => tracing_subscriber::registry()
             .with(filter)
-            .with(fmt::layer().json().with_ansi(false))
+            .with(fmt::layer().json().with_ansi(false).with_writer(io::stderr))
             .try_init()
             .map_err(LoggerError::Install),
         (LogFormat::Compact, Some(file)) => {

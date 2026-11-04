@@ -5,6 +5,7 @@ members = [
     "crates/atrust-client",
     "crates/atrust-net",
     "crates/hermes-proxy",
+    "crates/hermes-tun",
     "crates/atrust-browser",
     "crates/atrust-l3",
     "crates/atrust-protocol",

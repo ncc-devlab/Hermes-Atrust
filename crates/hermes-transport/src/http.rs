@@ -207,6 +207,17 @@ impl ReqwestTransport {
         config: &ReqwestTransportConfig,
         underlay: &crate::UnderlayOptions,
     ) -> Result<Self, HttpTransportError> {
+        Self::new_with_pinned_underlay(config, underlay, &[])
+    }
+
+    /// TUN hosts pin control-plane DNS before installing split routes. With
+    /// pins present, environmental HTTP proxies are disabled so a proxy's
+    /// changing upstream address cannot loop through the TUN.
+    pub fn new_with_pinned_underlay(
+        config: &ReqwestTransportConfig,
+        underlay: &crate::UnderlayOptions,
+        pins: &[(String, Vec<std::net::SocketAddr>)],
+    ) -> Result<Self, HttpTransportError> {
         if config.max_response_body == 0 {
             return Err(HttpTransportError::InvalidConfiguration(
                 "max_response_body must be greater than zero",
@@ -225,7 +236,14 @@ impl ReqwestTransport {
             .timeout(config.timeout)
             .danger_accept_invalid_certs(dangerous_tls)
             .local_address(underlay.local_address);
+        if !pins.is_empty() {
+            builder = builder.no_proxy();
+            for (host, addresses) in pins {
+                builder = builder.resolve_to_addrs(host, addresses);
+            }
+        }
         if let Some(interface) = &underlay.interface {
+            let _ = interface; // Unsupported platforms return below.
             #[cfg(any(
                 target_os = "linux",
                 target_os = "android",

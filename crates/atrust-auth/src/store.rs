@@ -10,9 +10,12 @@
 //! The file holds live gateway cookies, the SID, and the SignKey. It is created
 //! `0600` and an existing file is tightened to `0600` on every write.
 
-use std::fs::{File, OpenOptions};
+#[cfg(any(unix, test))]
+use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{BufWriter, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+#[cfg(all(unix, test))]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -193,15 +196,12 @@ impl StoredSession {
         ));
         let mut created = false;
         let result = (|| {
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&temporary)
-                .map_err(|error| io(path, error))?;
+            let file = hermes_transport::open_private_file(
+                &temporary,
+                OpenOptions::new().create_new(true).write(true),
+            )
+            .map_err(|error| io(path, error))?;
             created = true;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|error| io(path, error))?;
             let mut writer = BufWriter::new(file);
             serde_json::to_writer(&mut writer, self).map_err(SessionStoreError::Encode)?;
             writer.write_all(b"\n").map_err(|error| io(path, error))?;
@@ -211,9 +211,11 @@ impl StoredSession {
                 .sync_all()
                 .map_err(|error| io(path, error))?;
             std::fs::rename(&temporary, path).map_err(|error| io(path, error))?;
+            #[cfg(unix)]
             File::open(parent)
                 .and_then(|dir| dir.sync_all())
-                .map_err(|error| io(path, error))
+                .map_err(|error| io(path, error))?;
+            Ok(())
         })();
         if created && result.is_err() {
             let _ = std::fs::remove_file(&temporary);
@@ -356,8 +358,12 @@ mod tests {
         let path = temp_path("roundtrip");
         session.save(&path).unwrap();
 
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "session store must stay owner-only");
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "session store must stay owner-only"
+        );
 
         let loaded = StoredSession::load(&path).unwrap();
         loaded.ensure_gateway(&gateway).unwrap();
@@ -456,6 +462,7 @@ mod tests {
             "sid-cookie-value"
         );
         assert_eq!(StoredSession::load(&path).unwrap().sid, "new-sid");
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600

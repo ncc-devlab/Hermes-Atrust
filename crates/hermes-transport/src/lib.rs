@@ -1,8 +1,10 @@
 //! Runtime transport abstractions shared by protocol clients.
 
 mod http;
+mod private_file;
 mod tls;
 mod underlay;
+pub use private_file::open_private_file;
 pub use underlay::{SystemUnderlay, UnderlayDialer, UnderlayOptions};
 
 pub use http::{

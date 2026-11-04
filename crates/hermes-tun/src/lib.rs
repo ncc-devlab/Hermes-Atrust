@@ -1,0 +1,12 @@
+//! IPv4 split TUN. Route planning is pure; native changes are leased to a
+//! separate watchdog. No default routes, DNS settings or firewall changes.
+mod plan;
+mod platform;
+mod runtime;
+mod underlay;
+
+pub use ipnet::Ipv4Net;
+pub use plan::{RoutePlan, plan_routes};
+pub use platform::{NetworkState, RouteLease, watchdog};
+pub use runtime::{TunOptions, run};
+pub use underlay::PinnedUnderlay;

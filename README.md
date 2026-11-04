@@ -30,6 +30,17 @@ cargo build --release --locked
 
 新登录保存到同一个会话文件后，运行中的代理默认每 5 秒检查一次变更。它先用独立 Cookie jar 验证新会话和资源表，再替换运行时；验证失败保留原会话。`SIGINT`/`SIGTERM` 会关闭监听、活动代理连接和 L3 任务。
 
+## TUN 模式
+
+Linux 和 Windows 支持 IPv4 资源分流 TUN。先预览路由，再以管理员权限加 `--apply` 启用。首次建议用 `--include` 缩小目标，配合 `--run-seconds 60` 自动退出。Windows 需要把对应架构的官方 `wintun.dll` 放在程序同目录。
+
+```sh
+./target/release/atrust-probe --host atrust.xidian.edu.cn tun \
+  --session-file ~/.hermes/xidian-session.json --insecure-node-tls
+```
+
+TUN 保留默认路由和系统 DNS，排除局域网、已有具体路由、管理/代理连接、底层节点和 Fake IP 池。Linux 存在额外策略路由时拒绝自动激活。正常退出和异常结束都有路由清理；VIP、资源或出口变化时撤回路由并退出。步骤、透明代理共存边界和原生测试见 [TUN 模式说明](docs/tun-mode.md)。
+
 ## 集成边界
 
 - `atrust-client`：资源快照、节点健康、鉴权、TCP/L3、会话接管、事件和统计。
@@ -37,7 +48,7 @@ cargo build --release --locked
 - `hermes-proxy`：本地 SOCKS5、HTTP、DNS 服务。
 - `hermes-transport`：可注入 `UnderlayDialer`，以及明确的 HTTP/节点 TLS 策略。
 
-资源要求 TCP over L3 时，宿主需通过 `AtrustStack::with_l3_tcp` 提供 TCP/IP 网络栈。当前命令行没有内置该网络栈，会明确拒绝此类连接。TUN 设备和系统路由尚未实现。IPv4 分片被拒绝，内置 UDP 适配限制 payload 为 1372 字节。
+代理模式的资源要求 TCP over L3 时，宿主需通过 `AtrustStack::with_l3_tcp` 提供 TCP/IP 网络栈；`serve` 没有内置该栈，会明确拒绝此类连接。`tun` 使用操作系统 TCP/IP 栈直接接入 L3。IPv4 分片被拒绝，内置 UDP 适配限制 payload 为 1372 字节。
 
 会话文件接管不延长网关 SID 的寿命，不自动执行 MFA。已有 TCP 隧道由调用方持有；接管后新拨号使用新会话，旧 L3 会话及其数据报连接被关闭，数据报调用方需要重新拨号。
 
