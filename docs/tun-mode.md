@@ -75,6 +75,8 @@ watchdog 收到主进程 EOF，或超过 20 秒没有心跳时，按网卡名称
 
 ## 验证
 
+2026-11-04 真实浏览器会话实测：Linux 隔离环境中的路由和基本收发通过，但出现正文传输超时，以及约 300 秒资源刷新后的撤路退出，**真实路径稳定性未通过**。受控对端吞吐不能替代真实网关验收；完整数据见 [实测报告](tun-live-validation-2026-11-04.md)。
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
