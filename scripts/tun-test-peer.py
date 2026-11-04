@@ -201,7 +201,7 @@ async def peer(control, data, tls, resources, seconds):
         os.close(fd)
 
 
-def linux_test(binary, directory):
+def linux_test(binary, directory, core_cli=False):
     # Already inside a fresh client namespace. Fake transparent-proxy /1 routes
     # are confined here and never touch the machine's real network.
     ip("link", "add", "v2ray-test", "type", "dummy")
@@ -212,19 +212,43 @@ def linux_test(binary, directory):
     before = ip("-j", "-4", "route")
     base = [binary, "--host", "127.0.0.1", "--port", "18443", "--insecure-tls", "tun",
             "--session-file", str(directory / "session.json"), "--insecure-node-tls", "--apply"]
+    if core_cli:
+        base = [binary, "--host", "127.0.0.1", "--port", "18443", "--insecure-tls", "--tun",
+                "--session-file", str(directory / "session.json"), "--insecure-node-tls",
+                "--socks-bind", "127.0.0.1:0", "--http-bind", "127.0.0.1:0"]
     for forced in (False, True):
         with (directory / ("linux-kill.log" if forced else "linux-normal.log")).open("w") as log:
             process = subprocess.Popen(base + ["--run-seconds", "10"], stdout=log, stderr=log)
             try:
                 import time
                 for _ in range(100):
-                    if "hermes-" in ip("-j", "link") and '"203.0.113.77"' in ip("-j", "route"):
+                    ready = None
+                    if core_cli:
+                        for line in Path(log.name).read_text().splitlines():
+                            if line.startswith('{'):
+                                event = json.loads(line)
+                                if event.get("event") == "ready":
+                                    ready = event["data"]
+                    if (not core_cli or ready) and "hermes-" in ip("-j", "link") and '"203.0.113.77"' in ip("-j", "route"):
                         break
                     if process.poll() is not None:
                         raise RuntimeError("TUN exited early; inspect " + log.name)
                     time.sleep(0.1)
                 else:
                     raise RuntimeError("TUN did not become ready")
+                if core_cli:
+                    assert ready["mode"] == "tun" and ready["tun"]["vip"] == VIP
+                    for protocol, address in ready["listeners"].items():
+                        if address is None:
+                            continue
+                        host, port = address.rsplit(":", 1)
+                        with socket.create_connection((host, int(port)), timeout=3) as proxy:
+                            if protocol == "socks5":
+                                proxy.sendall(b"\x05\x01\x00")
+                                assert proxy.recv(2) == b"\x05\x00"
+                            elif protocol == "http":
+                                proxy.sendall(b"CONNECT unauthorized.invalid:443 HTTP/1.1\r\nHost: unauthorized.invalid\r\n\r\n")
+                                assert b"502" in proxy.recv(1024)
                 with socket.create_connection((TARGET, 18080), timeout=5) as tcp:
                     tcp.sendall(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
                     response = b""
@@ -241,6 +265,8 @@ def linux_test(binary, directory):
                 if forced:
                     process.kill()
                 process.wait(timeout=20)
+                if not forced:
+                    assert process.returncode == 0
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -258,6 +284,7 @@ def main():
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--linux-client")
+    parser.add_argument("--core-cli", action="store_true", help="--linux-client points to hermes-core instead of atrust-probe")
     parser.add_argument("--seconds", type=int, default=600)
     parser.add_argument("--extra-routes", type=int, default=0, choices=range(0,4096), metavar="0..4095")
     args = parser.parse_args()
@@ -271,7 +298,7 @@ def main():
             control.close()
             data.close()
             try:
-                linux_test(args.linux_client, args.directory)
+                linux_test(args.linux_client, args.directory, args.core_cli)
             finally:
                 os.kill(pid, signal.SIGTERM)
                 os.waitpid(pid, 0)

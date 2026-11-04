@@ -8,5 +8,5 @@ mod underlay;
 pub use ipnet::Ipv4Net;
 pub use plan::{RoutePlan, plan_routes};
 pub use platform::{NetworkState, RouteLease, watchdog};
-pub use runtime::{TunOptions, run};
+pub use runtime::{TunOptions, run, run_with_ready};
 pub use underlay::PinnedUnderlay;

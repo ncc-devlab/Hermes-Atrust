@@ -2,6 +2,8 @@
 
 Hermes 提供 Linux TUN 和 Windows Wintun 接入。系统 TCP/IP 栈生成的 IPv4 包经资源匹配、逐流鉴权后直接进入 aTrust L3；TCP、UDP、ICMP 使用同一路径，无需内置用户态 TCP/IP 栈。
 
+面向上层的新入口使用 `hermes-core --tun`，同时支持 SOCKS5/HTTP 监听和 JSONL 就绪事件，见 [核心对接文档](core-integration.md)。以下 `atrust-probe tun` 示例保留用于诊断和离线资源预览；它的 `--apply` 在新入口中对应移除 `--dry-run`。
+
 ## 使用
 
 先按现有登录流程保存有效会话。TUN 不自动登录或执行 MFA。

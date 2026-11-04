@@ -16,7 +16,6 @@ pub struct TunOptions {
     pub run_for: Option<Duration>,
 }
 
-#[cfg(any(target_os = "linux", windows))]
 pub async fn run(
     client: Arc<AtrustClient>,
     session: Arc<L3Session>,
@@ -24,6 +23,30 @@ pub async fn run(
     baseline: NetworkState,
     options: TunOptions,
     shutdown: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    run_with_ready(
+        client,
+        session,
+        plan,
+        baseline,
+        options,
+        shutdown,
+        || Ok(()),
+    )
+    .await
+}
+
+/// Invokes `ready` only after the device and all routes are installed. A failed
+/// notification follows the same awaited route cleanup as a runtime failure.
+#[cfg(any(target_os = "linux", windows))]
+pub async fn run_with_ready(
+    client: Arc<AtrustClient>,
+    session: Arc<L3Session>,
+    plan: RoutePlan,
+    baseline: NetworkState,
+    options: TunOptions,
+    shutdown: impl Future<Output = io::Result<()>>,
+    ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     use crate::RouteLease;
     use atrust_client::{EventDelivery, HermesEvent};
@@ -119,6 +142,7 @@ pub async fn run(
             .unwrap_or(Duration::from_secs(365 * 24 * 3600));
     tokio::pin!(shutdown);
     let outcome = async {
+        ready()?;
         loop {
             tokio::select! {
                 biased;
@@ -203,13 +227,14 @@ pub async fn run(
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-pub async fn run(
+pub async fn run_with_ready(
     _: Arc<AtrustClient>,
     _: Arc<L3Session>,
     _: RoutePlan,
     _: NetworkState,
     _: TunOptions,
     _: impl Future<Output = io::Result<()>>,
+    _: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

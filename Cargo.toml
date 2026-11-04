@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "apps/hermes-core",
     "apps/atrust-probe",
     "crates/atrust-auth",
     "crates/atrust-client",

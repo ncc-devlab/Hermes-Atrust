@@ -2,6 +2,8 @@
 
 状态日期：2026-11-04。
 
+常驻服务推荐使用独立入口 `hermes-core`；命令行、TUN 开关、监听地址、JSONL 生命周期和上层托管协议见 [核心对接文档](core-integration.md)。旧 `atrust-probe serve` 继续兼容。
+
 ## 本轮实现
 
 以本地 `zju-connect` 的 client/stack/dial/resolve/service 分层为参考，保留 Hermes 的协议、认证和资源边界，新增 `atrust-net` 与 `hermes-proxy`。没有引入 Go FFI，也没有从兼容客户端直接推断西电网关的续期行为。

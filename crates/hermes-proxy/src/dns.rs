@@ -86,6 +86,10 @@ impl DnsServer {
     pub fn local_addr(&self) -> SocketAddr {
         self.address
     }
+    /// Lets a process supervisor detect unexpected listener termination.
+    pub fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
     pub async fn shutdown(mut self) -> io::Result<()> {
         self.stop.send_replace(true);
         (&mut self.task).await.map_err(io::Error::other)?
