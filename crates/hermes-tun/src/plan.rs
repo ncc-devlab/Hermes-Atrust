@@ -11,8 +11,48 @@ const MAX_ROUTES: usize = 4096;
 pub struct RoutePlan {
     pub node_group: String,
     pub routes: Vec<Ipv4Net>,
+    #[serde(default)]
+    pub includes: Vec<Ipv4Net>,
     pub excluded: Vec<Ipv4Net>,
     pub domain_resources: usize,
+}
+
+/// True when `current` preserves the active TUN routes, node endpoints, and
+/// every IP authorization rule overlapping the installed `plan.routes`.
+///
+/// Server-side `domain_resources` (including periodic `resolved_ips` DNS cache
+/// churn) and IP resources outside an explicit `--include` filter do not alter
+/// kernel TUN routing or IP packet authorization and must not tear down TUN.
+pub fn same_tun_policy(
+    baseline: &ClientResources,
+    current: &ClientResources,
+    plan: &RoutePlan,
+) -> bool {
+    if baseline.node_groups != current.node_groups {
+        return false;
+    }
+    let Ok(recomputed) = plan_routes(current, &plan.node_group, &plan.includes, &plan.excluded)
+    else {
+        return false;
+    };
+    if recomputed.routes != plan.routes {
+        return false;
+    }
+    overlapping_ip_resources(baseline, &plan.routes)
+        .eq(overlapping_ip_resources(current, &plan.routes))
+}
+
+fn overlapping_ip_resources<'a>(
+    resources: &'a ClientResources,
+    routes: &'a [Ipv4Net],
+) -> impl Iterator<Item = &'a atrust_auth::IpResource> + 'a {
+    resources.ip_resources.iter().filter(move |resource| {
+        let lo = u32::from(resource.ip_min);
+        let hi = u32::from(resource.ip_max);
+        routes
+            .iter()
+            .any(|net| lo <= u32::from(net.broadcast()) && hi >= u32::from(net.network()))
+    })
 }
 
 /// Union resource intervals, subtract protected networks, then encode exactly
@@ -122,9 +162,13 @@ pub fn plan_routes(
             lo += 1u64 << bits;
         }
     }
+    let mut normalized_includes = includes.to_vec();
+    normalized_includes.sort_unstable();
+    normalized_includes.dedup();
     Ok(RoutePlan {
         node_group: group.to_owned(),
         routes,
+        includes: normalized_includes,
         excluded,
         domain_resources: resources.domain_resources.len(),
     })
@@ -133,7 +177,9 @@ pub fn plan_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atrust_auth::{DnsServers, IpResource, ResourceProtocol};
+    use atrust_auth::{
+        DnsServers, DomainResource, IpResource, NodeAddress, NodeGroup, ResourceProtocol,
+    };
 
     fn resources(lo: &str, hi: &str) -> ClientResources {
         ClientResources {
@@ -232,5 +278,88 @@ mod tests {
             plan_routes(&input, "g", &[], &[]).unwrap().routes,
             vec!["10.0.0.0/8".parse().unwrap(), "11.0.0.0/8".parse().unwrap()]
         );
+    }
+
+    #[test]
+    fn tun_policy_ignores_domain_resolved_ips_but_catches_routed_ip_and_node_changes() {
+        let mut baseline = resources("202.117.112.0", "202.117.112.255");
+        baseline.ip_resources.push(IpResource {
+            ip_min: "10.99.0.1".parse().unwrap(),
+            ip_max: "10.99.0.10".parse().unwrap(),
+            port_min: 1,
+            port_max: 65535,
+            protocol: ResourceProtocol::All,
+            app_id: "unselected".into(),
+            node_group_id: "g".into(),
+            tcp_prefers_l3: true,
+            addr_pretend: false,
+        });
+        baseline.domain_resources.push(DomainResource {
+            host: "portal.xidian.edu.cn".into(),
+            port_min: 443,
+            port_max: 443,
+            protocol: ResourceProtocol::Tcp,
+            app_id: "dom-1".into(),
+            node_group_id: "g".into(),
+            tcp_prefers_l3: false,
+            addr_pretend: false,
+            resolved_ips: vec![
+                "202.117.112.70".parse().unwrap(),
+                "202.117.112.71".parse().unwrap(),
+            ],
+        });
+        baseline.node_groups.push(NodeGroup {
+            id: "g".into(),
+            addresses: vec![NodeAddress {
+                address: "61.150.43.94:441".into(),
+                address_type: "ip".into(),
+            }],
+        });
+
+        let include = ["202.117.112.70/32".parse().unwrap()];
+        let plan = plan_routes(&baseline, "g", &include, &[]).unwrap();
+
+        // 1. Domain `resolved_ips` shuffling, changing IP set, or adding domain apps must not tear down TUN.
+        let mut refreshed = baseline.clone();
+        refreshed.domain_resources[0].resolved_ips = vec![
+            "202.117.119.9".parse().unwrap(),
+            "202.117.112.70".parse().unwrap(),
+        ];
+        refreshed
+            .domain_resources
+            .push(baseline.domain_resources[0].clone());
+        // Unrouted IP resource outside `--include` also does not affect installed TUN routes.
+        refreshed.ip_resources[1].port_max = 443;
+        assert!(same_tun_policy(&baseline, &refreshed, &plan));
+
+        // 2. Port/protocol/appId modification on an IP resource overlapping `plan.routes` must withdraw routes.
+        let mut narrowed_port = baseline.clone();
+        narrowed_port.ip_resources[0].port_max = 443;
+        assert!(!same_tun_policy(&baseline, &narrowed_port, &plan));
+
+        // 3. Shadowing rule from another node group overlapping `plan.routes` must withdraw routes.
+        let mut shadowed = baseline.clone();
+        shadowed.ip_resources.push(IpResource {
+            ip_min: "202.117.112.70".parse().unwrap(),
+            ip_max: "202.117.112.70".parse().unwrap(),
+            port_min: 443,
+            port_max: 443,
+            protocol: ResourceProtocol::Tcp,
+            app_id: "shadow".into(),
+            node_group_id: "other-group".into(),
+            tcp_prefers_l3: true,
+            addr_pretend: false,
+        });
+        assert!(!same_tun_policy(&baseline, &shadowed, &plan));
+
+        // 4. Revoking the routed IP range must withdraw routes.
+        let mut revoked = baseline.clone();
+        revoked.ip_resources.remove(0);
+        assert!(!same_tun_policy(&baseline, &revoked, &plan));
+
+        // 5. Node group endpoint change must withdraw routes (PinnedUnderlay exclusions would be stale).
+        let mut node_changed = baseline.clone();
+        node_changed.node_groups[0].addresses[0].address = "61.150.43.95:441".into();
+        assert!(!same_tun_policy(&baseline, &node_changed, &plan));
     }
 }

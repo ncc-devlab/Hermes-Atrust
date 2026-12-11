@@ -169,9 +169,11 @@ const MAX_STORED_PROTOCOL_MESSAGES: usize = 64;
 const MIN_UNAMBIGUOUS_CONNECT_TOKEN: usize = 17;
 
 const READ_CHUNK: usize = 16 * 1024;
-const WRITE_QUEUE_DEPTH: usize = 64;
+const WRITE_QUEUE_DEPTH: usize = 256;
+const WRITE_BATCH_MAX_FRAMES: usize = 32;
+const WRITE_BATCH_MAX_BYTES: usize = 64 * 1024;
 const AUTH_RETRY_QUEUE_DEPTH: usize = 64;
-const PACKET_QUEUE_DEPTH: usize = 256;
+const PACKET_QUEUE_DEPTH: usize = 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -673,13 +675,25 @@ impl L3Session {
                     biased;
                     _ = writer_stop.changed() => break,
                     frame = write_rx.recv() => {
-                        let Some(frame) = frame else { break };
+                        let Some(first) = frame else { break };
+                        let mut batch_bytes = first.bytes.len();
+                        let mut batch = Vec::with_capacity(WRITE_BATCH_MAX_FRAMES);
+                        batch.push(first);
+                        while batch.len() < WRITE_BATCH_MAX_FRAMES
+                            && batch_bytes < WRITE_BATCH_MAX_BYTES
+                        {
+                            let Ok(next) = write_rx.try_recv() else { break };
+                            batch_bytes += next.bytes.len();
+                            batch.push(next);
+                        }
                         let result = tokio::select! {
                             biased;
                             _ = writer_stop.changed() => break,
                             result = timeout(WRITE_TIMEOUT, async {
-                                write_half.write_all(&frame.bytes).await
-                                    .map_err(|error| (L3CloseReason::WriteError, error))?;
+                                for item in &batch {
+                                    write_half.write_all(&item.bytes).await
+                                        .map_err(|error| (L3CloseReason::WriteError, error))?;
+                                }
                                 write_half.flush().await
                                     .map_err(|error| (L3CloseReason::FlushError, error))
                             }) => result,
@@ -689,8 +703,10 @@ impl L3Session {
                             break;
                         }
                         if let Err((reason, error)) = result.expect("write completed before deadline") {
-                            if let Some(written) = frame.written {
-                                let _ = written.send(Err(()));
+                            for item in batch {
+                                if let Some(written) = item.written {
+                                    let _ = written.send(Err(()));
+                                }
                             }
                             warn!(event = "atrust_l3.session.write_failed", %error);
                             writer_shared.shutdown(
@@ -699,15 +715,17 @@ impl L3Session {
                             );
                             break;
                         }
-                        if let Some(written) = frame.written {
-                            let _ = written.send(Ok(()));
-                        }
-                        if frame.heartbeat {
-                            writer_shared.first_heartbeat_written.lock().expect("heartbeat clock mutex")
-                                .get_or_insert_with(tokio::time::Instant::now);
-                            writer_shared
-                                .heartbeat_requests_sent
-                                .fetch_add(1, Ordering::Relaxed);
+                        for item in batch {
+                            if let Some(written) = item.written {
+                                let _ = written.send(Ok(()));
+                            }
+                            if item.heartbeat {
+                                writer_shared.first_heartbeat_written.lock().expect("heartbeat clock mutex")
+                                    .get_or_insert_with(tokio::time::Instant::now);
+                                writer_shared
+                                    .heartbeat_requests_sent
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }

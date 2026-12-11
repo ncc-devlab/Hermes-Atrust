@@ -79,7 +79,10 @@ impl UnderlayDialer for SystemUnderlay {
                 socket.bind(SocketAddr::new(ip, 0))?;
             }
             match tokio::time::timeout(Duration::from_secs(3), socket.connect(address)).await {
-                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Ok(stream)) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
                 Ok(Err(failure)) => error = failure,
                 Err(_) => {
                     error = io::Error::new(io::ErrorKind::TimedOut, "underlay address timed out")
@@ -103,6 +106,7 @@ mod tests {
         });
         let stream = dialer.connect("127.0.0.1", port).await.unwrap();
         assert_eq!(stream.local_addr().unwrap().ip().to_string(), "127.0.0.1");
+        assert!(stream.nodelay().unwrap());
         dialer.update(UnderlayOptions {
             local_address: Some("::1".parse().unwrap()),
             interface: None,

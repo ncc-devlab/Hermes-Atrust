@@ -299,7 +299,11 @@ async fn serve(
         receiver.clone(),
     );
     if let Some(mut prepared) = preparation {
-        if runtime.resources().await.resources().as_ref() != &prepared.resources {
+        if !hermes_tun::same_tun_policy(
+            &prepared.resources,
+            runtime.resources().await.resources(),
+            &prepared.plan,
+        ) {
             return Err("resources changed during preparation; restart core".into());
         }
         let l3 = runtime

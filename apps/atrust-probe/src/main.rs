@@ -2526,7 +2526,7 @@ async fn run_tun(
         atrust_client::AtrustClient::start(auth, session.configuration, session.material, config)
             .await?;
     let result = async {
-        if runtime.resources().await.resources().as_ref() != &resources {
+        if !hermes_tun::same_tun_policy(&resources, runtime.resources().await.resources(), &plan) {
             return Err("resources changed during preparation; rerun preview".into());
         }
         let l3 = runtime.connect_node_group(&group).await?;
