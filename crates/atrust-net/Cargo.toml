@@ -10,11 +10,11 @@ async-trait.workspace = true
 atrust-auth = { path = "../atrust-auth" }
 atrust-client = { path = "../atrust-client" }
 atrust-l3 = { path = "../atrust-l3" }
-tokio = { workspace = true, features = ["io-util", "sync"] }
+hermes-transport = { path = "../hermes-transport" }
+tokio = { workspace = true, features = ["io-util", "net", "sync"] }
 
 [dev-dependencies]
 hermes-model = { path = "../hermes-model" }
-hermes-transport = { path = "../hermes-transport" }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use atrust_auth::FlowProtocol;
 use atrust_client::AtrustClient;
+use hermes_transport::UnderlayDialer;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -24,6 +25,7 @@ pub struct ProxyDialer {
     stack: Arc<dyn NetworkStack>,
     resolver: Arc<Resolver>,
     pool: Mutex<FakeIpPool>,
+    direct_underlay: Option<Arc<dyn UnderlayDialer>>,
 }
 impl ProxyDialer {
     /// IPv4 DNS service, including policy-aware Fake IP. Other query types
@@ -56,7 +58,16 @@ impl ProxyDialer {
             stack,
             resolver,
             pool: Mutex::new(FakeIpPool::new(8192)),
+            direct_underlay: None,
         }
+    }
+
+    /// Enables direct physical-network fallback for TCP targets outside the
+    /// authorized aTrust resource table (used in system-proxy mode).
+    #[must_use]
+    pub fn with_direct_underlay(mut self, underlay: Arc<dyn UnderlayDialer>) -> Self {
+        self.direct_underlay = Some(underlay);
+        self
     }
 
     async fn original_host(
@@ -147,31 +158,103 @@ impl ProxyDialer {
 #[async_trait]
 impl ProxyConnector for ProxyDialer {
     async fn dial_tcp(&self, host: &str, port: u16) -> io::Result<TcpStream> {
-        let host = self.original_host(host, port, FlowProtocol::Tcp).await?;
+        let raw_is_ipv6 = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6());
+        let host = if raw_is_ipv6 {
+            self.client.check_session().await.map_err(crate::io_error)?;
+            host.to_owned()
+        } else {
+            self.original_host(host, port, FlowProtocol::Tcp).await?
+        };
         // The aTrust native TCP handshake carries the hostname directly; it
         // needs no preliminary DNS lookup, which might itself require L3.
-        if host.parse::<Ipv4Addr>().is_err()
-            && let Some(resource) = self.client.route(&host, port, FlowProtocol::Tcp).await
-            && !resource.tcp_prefers_l3
-        {
+        if !raw_is_ipv6 && host.parse::<Ipv4Addr>().is_err() {
+            if let Some(resource) = self.client.route(&host, port, FlowProtocol::Tcp).await {
+                if !resource.tcp_prefers_l3 {
+                    return self
+                        .stack
+                        .dial_tcp(Destination {
+                            host,
+                            address: Ipv4Addr::UNSPECIFIED,
+                            port,
+                            domain_resource: true,
+                            resource,
+                        })
+                        .await;
+                }
+                return self
+                    .stack
+                    .dial_tcp(
+                        self.resolver
+                            .resolve(&host, port, FlowProtocol::Tcp)
+                            .await?,
+                    )
+                    .await;
+            }
+        }
+        let Some(underlay) = &self.direct_underlay else {
+            if raw_is_ipv6 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "IPv6 destination is outside authorized resources",
+                ));
+            }
             return self
                 .stack
-                .dial_tcp(Destination {
-                    host,
-                    address: Ipv4Addr::UNSPECIFIED,
-                    port,
-                    domain_resource: true,
-                    resource,
-                })
+                .dial_tcp(
+                    self.resolver
+                        .resolve(&host, port, FlowProtocol::Tcp)
+                        .await?,
+                )
                 .await;
+        };
+
+        if raw_is_ipv6 {
+            return Ok(Box::new(underlay.connect(&host, port).await?));
         }
-        self.stack
-            .dial_tcp(
-                self.resolver
-                    .resolve(&host, port, FlowProtocol::Tcp)
-                    .await?,
-            )
+        if let Ok(ip) = host.parse::<Ipv4Addr>() {
+            if let Some(resource) = self.client.route(&host, port, FlowProtocol::Tcp).await {
+                return self
+                    .stack
+                    .dial_tcp(Destination {
+                        host,
+                        address: ip,
+                        port,
+                        domain_resource: false,
+                        resource,
+                    })
+                    .await;
+            }
+            return Ok(Box::new(underlay.connect(&host, port).await?));
+        }
+        if let Ok(destination) = self.resolver.resolve(&host, port, FlowProtocol::Tcp).await {
+            return self.stack.dial_tcp(destination).await;
+        }
+        let resolved = tokio::net::lookup_host((host.as_str(), port))
             .await
+            .ok()
+            .map(Iterator::collect::<Vec<_>>);
+        if let Some(addresses) = resolved {
+            for addr in addresses {
+                if let IpAddr::V4(ip) = addr.ip()
+                    && let Some(resource) = self
+                        .client
+                        .route(&ip.to_string(), port, FlowProtocol::Tcp)
+                        .await
+                {
+                    return self
+                        .stack
+                        .dial_tcp(Destination {
+                            host,
+                            address: ip,
+                            port,
+                            domain_resource: false,
+                            resource,
+                        })
+                        .await;
+                }
+            }
+        }
+        Ok(Box::new(underlay.connect(&host, port).await?))
     }
     async fn dial_udp(&self, host: &str, port: u16) -> io::Result<Arc<dyn Datagram>> {
         let host = self.original_host(host, port, FlowProtocol::Udp).await?;
@@ -227,6 +310,38 @@ mod tests {
                 .await
                 .unwrap(),
             fake
+        );
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn direct_fallback_dials_unmatched_hosts_but_keeps_authorized_and_fake_ip_rules() {
+        let client = crate::test_support::client(false).await;
+        let stack = Arc::new(Stack::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let strict = ProxyDialer::new(client.clone(), stack.clone(), ResolverConfig::default());
+        assert_eq!(
+            strict.dial_tcp("127.0.0.1", port).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let fallback = ProxyDialer::new(client.clone(), stack.clone(), ResolverConfig::default())
+            .with_direct_underlay(Arc::new(hermes_transport::SystemUnderlay::default()));
+        fallback.dial_tcp("portal.test", 443).await.unwrap();
+        assert_eq!(*stack.0.lock().unwrap(), ["portal.test"]);
+
+        let _direct = fallback.dial_tcp("127.0.0.1", port).await.unwrap();
+        let (_accepted, _) = listener.accept().await.unwrap();
+
+        assert_eq!(
+            fallback
+                .dial_tcp("198.18.9.9", 443)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
         );
         client.shutdown().await;
     }

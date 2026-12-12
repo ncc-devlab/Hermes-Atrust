@@ -6,7 +6,7 @@
 //! - a **reader** task splitting the inbound byte stream into frames and
 //!   dispatching `0x93` (auth), `0x94` (data), `0x95` (heartbeat ack) and
 //!   `0x96` (second VIP) and `0x97` (asynchronous VIP update);
-//! - a **heartbeat** task emitting `05 15 00 00` every 25 seconds.
+//! - a **heartbeat** task emitting `05 15 00 00` every 20 seconds.
 //!
 //! The session is established by the same SID-only exchange as a standalone
 //! Get-IP (`05 01 D0` / `53 00` / `05 04 ...`), except the connection is kept
@@ -52,8 +52,8 @@ use crate::conntrack::{
 use crate::get_ip::{GetIpv4Error, GetIpv4Response, request_ipv4};
 use crate::packet::{Ipv4Flow, PacketError, parse_ipv4_flow};
 
-/// Heartbeat cadence validated for one L3 connection.
-pub const L3_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+/// Heartbeat cadence validated for one L3 connection (server closes after 35s idle).
+pub const L3_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 /// Close after three unanswered probe intervals; cadence remains deployment-controlled.
 pub const L3_HEARTBEAT_MISS_LIMIT: u64 = 3;
 

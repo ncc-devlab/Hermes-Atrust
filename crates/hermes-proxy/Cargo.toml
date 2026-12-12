@@ -7,8 +7,11 @@ rust-version.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+atrust-auth = { path = "../atrust-auth" }
+atrust-client = { path = "../atrust-client" }
 atrust-net = { path = "../atrust-net" }
 base64.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync"] }
 url.workspace = true
 

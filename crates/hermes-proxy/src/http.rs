@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use url::Url;
 
-use crate::{ProxyConfig, connect, invalid};
+use crate::{CountingStream, ProxyConfig, connect, invalid};
 
 async fn header(stream: &mut BufReader<TcpStream>) -> io::Result<String> {
     let mut bytes = Vec::new();
@@ -120,7 +120,7 @@ pub(super) async fn serve(
     .filter(|port| *port != 0)
     .ok_or_else(|| invalid("missing HTTP port"))?;
     let mut target = match connect(connector.as_ref(), host, port, config.connect_timeout).await {
-        Ok(target) => target,
+        Ok(target) => CountingStream::new(target, config.traffic.clone()),
         Err(error) => {
             let status = if error.kind() == io::ErrorKind::PermissionDenied {
                 "403 Forbidden"

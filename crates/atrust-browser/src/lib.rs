@@ -929,11 +929,13 @@ fn chrome_capabilities() -> Value {
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| {
-            format!(
-                "/tmp/hermes-chrome-profile-{}-{}",
-                std::process::id(),
-                stamp
-            )
+            std::env::temp_dir()
+                .join(format!(
+                    "hermes-chrome-profile-{}-{stamp}",
+                    std::process::id()
+                ))
+                .to_string_lossy()
+                .into_owned()
         });
     let mut options = json!({
         "args": [

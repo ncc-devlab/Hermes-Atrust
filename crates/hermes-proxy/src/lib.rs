@@ -1,18 +1,103 @@
 //! Bounded local proxy listeners sharing one address-oriented dialer.
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use atrust_net::ProxyConnector;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 mod dns;
 mod http;
+mod pac;
 mod socks;
 pub use dns::{DnsResponder, DnsServer, PolicyDns};
+pub use pac::{PacServer, PacTargets, render_pac};
+
+#[derive(Default, Debug)]
+pub struct TrafficCounter {
+    tx_bytes: AtomicU64,
+    rx_bytes: AtomicU64,
+}
+
+impl TrafficCounter {
+    pub fn record_tx(&self, bytes: u64) {
+        self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn record_rx(&self, bytes: u64) {
+        self.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> (u64, u64) {
+        (
+            self.tx_bytes.load(Ordering::Relaxed),
+            self.rx_bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+pub(crate) struct CountingStream<S> {
+    inner: S,
+    traffic: Option<Arc<TrafficCounter>>,
+}
+
+impl<S> CountingStream<S> {
+    pub(crate) fn new(inner: S, traffic: Option<Arc<TrafficCounter>>) -> Self {
+        Self { inner, traffic }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let delta = buf.filled().len().saturating_sub(before);
+            if delta > 0
+                && let Some(traffic) = &self.traffic
+            {
+                traffic.record_rx(delta as u64);
+            }
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+            && let Some(traffic) = &self.traffic
+        {
+            traffic.record_tx(*n as u64);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 #[derive(Clone)]
 pub struct Credentials {
@@ -31,6 +116,7 @@ pub struct ProxyConfig {
     pub handshake_timeout: Duration,
     pub connect_timeout: Duration,
     pub credentials: Option<Credentials>,
+    pub traffic: Option<Arc<TrafficCounter>>,
 }
 impl Default for ProxyConfig {
     fn default() -> Self {
@@ -39,6 +125,7 @@ impl Default for ProxyConfig {
             handshake_timeout: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(45),
             credentials: None,
+            traffic: None,
         }
     }
 }

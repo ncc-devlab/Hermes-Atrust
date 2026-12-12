@@ -163,6 +163,9 @@ enum Command {
     Serve(ServeArgs),
     /// Fetch authentication methods without logging in.
     AuthConfig {
+        /// Emit only public authentication method metadata as JSON on stdout.
+        #[arg(long)]
+        output_json: bool,
         #[arg(long)]
         modified: bool,
         #[arg(long)]
@@ -879,6 +882,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Command::AuthConfig {
+            output_json,
             modified,
             need_ticket,
         } => {
@@ -888,6 +892,20 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     need_ticket,
                 })
                 .await?;
+            if output_json {
+                let methods: Vec<_> = configuration
+                    .methods
+                    .iter()
+                    .map(|method| {
+                        json!({
+                            "login_domain": method.login_domain,
+                            "auth_type": method.auth_type,
+                            "auth_name": method.auth_name,
+                        })
+                    })
+                    .collect();
+                println!("{}", json!({"version": 1, "methods": methods}));
+            }
             info!(
                 event = "probe.auth_config",
                 login_state = ?configuration.login_state,

@@ -9,7 +9,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
-use crate::{ProxyConfig, connect, invalid};
+use crate::{CountingStream, ProxyConfig, connect, invalid};
 
 async fn address(stream: &mut TcpStream) -> io::Result<(String, u16)> {
     let host = match stream.read_u8().await? {
@@ -118,8 +118,9 @@ pub(super) async fn serve(
     let bound = stream.local_addr()?;
     match command {
         1 => match connect(connector.as_ref(), &host, port, config.connect_timeout).await {
-            Ok(mut target) => {
+            Ok(target) => {
                 reply(&mut stream, 0, bound).await?;
+                let mut target = CountingStream::new(target, config.traffic.clone());
                 tokio::io::copy_bidirectional(&mut stream, &mut target).await?;
             }
             Err(error) => {
