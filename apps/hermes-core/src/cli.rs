@@ -19,14 +19,20 @@ pub struct Cli {
     /// Enable native split TUN in addition to the local listeners (requires admin).
     #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = false, action = clap::ArgAction::Set)]
     pub tun: bool,
-    #[arg(long, default_value = "127.0.0.1:1080")]
+    #[arg(long, default_value = "127.0.0.1:21080")]
     pub socks_bind: SocketAddr,
-    #[arg(long, default_value = "127.0.0.1:1081")]
+    #[arg(long, default_value = "127.0.0.1:21081")]
     pub http_bind: SocketAddr,
     #[arg(long, conflicts_with = "socks_bind")]
     pub no_socks: bool,
     #[arg(long, conflicts_with = "http_bind")]
     pub no_http: bool,
+    /// Optional local loopback HTTP PAC endpoint (/proxy.pac).
+    #[arg(long)]
+    pub pac_bind: Option<SocketAddr>,
+    /// Connect directly to non-Fake-IP TCP targets outside authorized resources.
+    #[arg(long)]
+    pub unmatched_direct: bool,
     /// Optional local DNS over UDP and TCP (same port).
     #[arg(long)]
     pub dns_bind: Option<SocketAddr>,
@@ -70,6 +76,17 @@ pub struct Cli {
     pub exclude: Vec<hermes_tun::Ipv4Net>,
     #[arg(long, default_value_t = 1400, value_parser = clap::value_parser!(u16).range(576..=1400))]
     pub mtu: u16,
+    /// Maintain a background 441 IPTUN (L3) session in proxy mode to trigger
+    /// server-side session/VIP renewal.
+    #[arg(long)]
+    pub l3_keepalive: bool,
+    /// Interval in seconds between minimal authorized TCP SYN data probes on the
+    /// background L3 keepalive session (0 disables data probes, heartbeat only).
+    #[arg(long, default_value_t = 1800)]
+    pub keepalive_data_seconds: u64,
+    /// Optional explicit authorized IPv4:port target for L3 data keepalive probes.
+    #[arg(long)]
+    pub keepalive_target: Option<SocketAddrV4>,
     #[arg(long)]
     pub json_logs: bool,
     #[arg(long)]
@@ -97,9 +114,18 @@ impl Cli {
         if !self.tun && self.no_socks && self.no_http && self.dns_bind.is_none() {
             return Err("enable at least one of SOCKS5, HTTP, DNS or TUN");
         }
+        if let Some(pac) = self.pac_bind {
+            if !pac.ip().is_loopback() {
+                return Err("--pac-bind must use a loopback address");
+            }
+            if self.no_socks && self.no_http {
+                return Err("--pac-bind requires at least one of SOCKS5 or HTTP");
+            }
+        }
         let addresses: Vec<_> = [
             (!self.no_socks).then_some(self.socks_bind),
             (!self.no_http).then_some(self.http_bind),
+            self.pac_bind,
             self.dns_bind,
         ]
         .into_iter()
@@ -137,8 +163,8 @@ mod tests {
     fn default_and_optional_tun_modes() {
         let cli = parse(&[]);
         assert!(!cli.tun);
-        assert_eq!(cli.socks_bind.to_string(), "127.0.0.1:1080");
-        assert_eq!(cli.http_bind.to_string(), "127.0.0.1:1081");
+        assert_eq!(cli.socks_bind.to_string(), "127.0.0.1:21080");
+        assert_eq!(cli.http_bind.to_string(), "127.0.0.1:21081");
         assert!(parse(&["--tun"]).tun);
         assert!(!parse(&["--tun=false"]).tun);
         assert!(
@@ -148,19 +174,46 @@ mod tests {
         );
         assert!(parse(&["--no-socks", "--no-http"]).validate().is_err());
         assert!(parse(&["--tun=false", "--dry-run"]).validate().is_err());
+        assert!(
+            parse(&["--pac-bind", "0.0.0.0:21082"]).validate().is_err(),
+            "PAC must reject non-loopback binds"
+        );
+        assert!(
+            parse(&[
+                "--tun",
+                "--no-socks",
+                "--no-http",
+                "--pac-bind",
+                "127.0.0.1:0"
+            ])
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
     fn listener_conflicts_and_ephemeral_ports() {
         assert!(
-            parse(&["--http-bind", "127.0.0.1:1080"])
+            parse(&["--http-bind", "127.0.0.1:21080"])
                 .validate()
                 .is_err()
         );
         assert!(
-            parse(&["--socks-bind", "127.0.0.1:0", "--http-bind", "127.0.0.1:0"])
+            parse(&["--pac-bind", "127.0.0.1:21081"])
                 .validate()
-                .is_ok()
+                .is_err()
+        );
+        assert!(
+            parse(&[
+                "--socks-bind",
+                "127.0.0.1:0",
+                "--http-bind",
+                "127.0.0.1:0",
+                "--pac-bind",
+                "127.0.0.1:0"
+            ])
+            .validate()
+            .is_ok()
         );
     }
 

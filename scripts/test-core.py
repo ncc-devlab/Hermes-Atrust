@@ -33,7 +33,9 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         if "onlineInfo" in self.path and "invalid" in self.headers.get("Cookie", ""):
             body = {"code": -1, "msg": "fixture rejected session"}
         elif "authConfig" in self.path:
-            body = {"code": 0, "data": {"isLogin": 1, "csrfToken": "test"}}
+            body = {"code": 0, "data": {"isLogin": 1, "csrfToken": "test",
+                    "authServerInfoList": [{"loginDomain": "fixture-cas", "authType": "cas",
+                                            "authName": "Fixture SSO", "loginUrl": "https://ids.example/?ticket=secret"}]}}
         elif "onlineInfo" in self.path:
             body = {"code": 0, "data": {"username": "core-test"}}
         elif "clientResource" in self.path:
@@ -89,6 +91,18 @@ class Core:
 
 
 class ContractTests(unittest.TestCase):
+    def test_public_auth_method_discovery(self):
+        if not PROBE_BINARY:
+            self.skipTest("pass --probe-binary to test desktop login discovery")
+        result = subprocess.run([PROBE_BINARY, "--host", "127.0.0.1", "--port",
+                                 str(self.server.server_port), "--insecure-tls", "auth-config", "--output-json"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"version": 1, "methods": [
+            {"login_domain": "fixture-cas", "auth_type": "cas", "auth_name": "Fixture SSO"}]})
+        self.assertNotIn("secret", result.stdout)
+        self.assertNotIn("csrf", result.stdout)
+
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix="hermes-core-test-")
@@ -213,7 +227,9 @@ class ContractTests(unittest.TestCase):
             occupied.bind(("127.0.0.1", 0))
             occupied.listen()
             core = self.start(["--socks-bind", "127.0.0.1:0", "--http-bind", f"127.0.0.1:{occupied.getsockname()[1]}"])
-            self.assertEqual(core.event("error")["code"], "runtime_failed")
+            failure = core.event("error")
+            self.assertEqual(failure["code"], "runtime_failed")
+            self.assertEqual(failure["reason"], "listener_address_in_use")
             self.assertEqual(core.process.wait(timeout=5), 1)
             self.assertNotIn("ready", [event["event"] for event in core.seen])
 
@@ -227,10 +243,58 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(events[0]["event"], "config_valid")
         self.assertFalse(events[0]["data"]["session_verified_online"])
 
+    def test_pac_endpoint_and_unmatched_direct_fallback(self):
+        echo = socket.socket()
+        echo.bind(("127.0.0.1", 0))
+        echo.listen()
+        self.addCleanup(echo.close)
+        target_port = echo.getsockname()[1]
+
+        def serve_once():
+            try:
+                conn, _ = echo.accept()
+                with conn:
+                    data = conn.recv(64)
+                    conn.sendall(b"echo:" + data)
+            except OSError:
+                pass
+
+        threading.Thread(target=serve_once, daemon=True).start()
+
+        core = self.start(["--socks-bind", "127.0.0.1:0", "--http-bind", "127.0.0.1:0",
+                           "--pac-bind", "127.0.0.1:0", "--unmatched-direct", "--stdin-control"])
+        ready = core.event("ready")
+        pac_url = ready["pac_url"]
+        self.assertTrue(pac_url.startswith("http://127.0.0.1:") and pac_url.endswith("/proxy.pac"))
+        pac_addr = pac_url.split("://", 1)[1].split("/", 1)[0]
+        pac_host, pac_port = pac_addr.split(":")
+        with socket.create_connection((pac_host, int(pac_port)), timeout=3) as stream:
+            stream.sendall(b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            response = b""
+            while chunk := stream.recv(4096):
+                response += chunk
+        self.assertIn(b"200 OK", response)
+        self.assertIn(b"FindProxyForURL", response)
+        self.assertIn(ready["listeners"]["http"].encode(), response)
+
+        http_host, http_port = ready["listeners"]["http"].split(":")
+        with socket.create_connection((http_host, int(http_port)), timeout=3) as stream:
+            stream.sendall(f"CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n".encode())
+            self.assertIn(b"200", stream.recv(1024))
+            stream.sendall(b"ping")
+            self.assertEqual(stream.recv(64), b"echo:ping")
+
+        core.process.stdin.write('{"command":"shutdown"}\n')
+        core.process.stdin.flush()
+        self.assertEqual(core.event("stopped")["exit_code"], 0)
+        self.assertEqual(core.process.wait(timeout=5), 0)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True)
+    parser.add_argument("--probe-binary")
     args = parser.parse_args()
     BINARY = str(Path(args.binary).resolve())
+    PROBE_BINARY = str(Path(args.probe_binary).resolve()) if args.probe_binary else None
     unittest.main(argv=[__file__], verbosity=2)

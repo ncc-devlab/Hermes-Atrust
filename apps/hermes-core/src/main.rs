@@ -1,6 +1,7 @@
 mod cli;
 mod control;
 mod events;
+mod keepalive;
 mod listeners;
 mod tun;
 
@@ -91,7 +92,7 @@ async fn main() -> ExitCode {
             tracing::error!(%error, "core failed");
             let _ = emit(
                 "error",
-                json!({"code":"runtime_failed", "message":"Core failed; inspect stderr for details"}),
+                json!({"code":"runtime_failed", "reason":events::failure_reason(error.as_ref()), "message":"Core failed; inspect stderr for details"}),
             );
             let _ = emit("stopped", json!({"exit_code":1}));
             ExitCode::FAILURE
@@ -189,11 +190,13 @@ async fn run(
         &pins,
     )?);
     let auth = Arc::new(AuthClient::new(endpoint.clone(), transport.clone()));
+    emit("progress", json!({"stage":"session"}))?;
     let (configuration, material) = restore(&auth, &transport, &endpoint, path).await?;
     let config = AtrustClientConfig::new(endpoint.clone(), tls(cli.insecure_node_tls))
         .with_underlay(Arc::new(hermes_transport::SystemUnderlay::new(
             underlay.clone(),
         )));
+    emit("progress", json!({"stage":"resources"}))?;
     let preparation = if cli.tun {
         let resources = auth.client_resource(&configuration).await?;
         Some(
@@ -236,7 +239,8 @@ async fn run(
         .unwrap_or(config);
     let runtime = AtrustClient::start(auth, configuration, material, config).await?;
     let result = async {
-        let listeners = Listeners::bind(runtime.clone(), cli, credentials).await?;
+        emit("progress", json!({"stage":"listeners"}))?;
+        let listeners = Listeners::bind(runtime.clone(), cli, &underlay, credentials).await?;
         let serving = serve(
             cli,
             runtime.clone(),
@@ -261,6 +265,71 @@ async fn run(
     result
 }
 
+fn format_ports(min: u16, max: u16) -> String {
+    if (min == 0 || min == 1) && max == 65535 {
+        "*".into()
+    } else if min == max {
+        min.to_string()
+    } else {
+        format!("{min}-{max}")
+    }
+}
+
+fn format_ip_range(min: std::net::Ipv4Addr, max: std::net::Ipv4Addr) -> String {
+    if min == max {
+        return min.to_string();
+    }
+    let start = u32::from(min);
+    let end = u32::from(max);
+    let span = end.saturating_sub(start);
+    let size = u64::from(span) + 1;
+    if size.is_power_of_two() {
+        let host_bits = size.trailing_zeros();
+        let mask = if host_bits >= 32 {
+            0
+        } else {
+            !((1u32 << host_bits) - 1)
+        };
+        if (start & mask) == start {
+            return format!("{min}/{}", 32 - host_bits);
+        }
+    }
+    format!("{min}-{max}")
+}
+
+fn emit_resources(resources: &atrust_auth::ClientResources) -> io::Result<()> {
+    const MAX_ITEMS: usize = 300;
+    let total = resources.domain_resources.len() + resources.ip_resources.len();
+    let mut items = Vec::with_capacity(total.min(MAX_ITEMS));
+    for item in &resources.domain_resources {
+        if items.len() >= MAX_ITEMS {
+            break;
+        }
+        items.push(json!({
+            "kind": "domain",
+            "target": item.host,
+            "ports": format_ports(item.port_min, item.port_max),
+            "protocol": item.protocol.as_str(),
+            "app_id": item.app_id,
+            "tcp_prefers_l3": item.tcp_prefers_l3,
+        }));
+    }
+    for item in &resources.ip_resources {
+        if items.len() >= MAX_ITEMS {
+            break;
+        }
+        items.push(json!({
+            "kind": "ip",
+            "target": format_ip_range(item.ip_min, item.ip_max),
+            "ports": format_ports(item.port_min, item.port_max),
+            "protocol": item.protocol.as_str(),
+            "app_id": item.app_id,
+            "tcp_prefers_l3": item.tcp_prefers_l3,
+        }));
+    }
+    emit("resources", json!({ "total": total, "items": items }))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve(
     cli: &Cli,
@@ -274,11 +343,19 @@ async fn serve(
     stop: watch::Sender<bool>,
     receiver: watch::Receiver<bool>,
 ) -> Result<(), Error> {
+    let initial_resources = runtime.resources().await;
     let ready = |tun: serde_json::Value| -> io::Result<()> {
         emit(
             "ready",
-            json!({"mode":if cli.tun {"tun"} else {"proxy"}, "listeners":listeners.addresses(), "tun":tun, "proxy_auth":cli.proxy_auth}),
+            json!({
+                "mode": if cli.tun { "tun" } else { "proxy" },
+                "listeners": listeners.addresses(),
+                "pac_url": listeners.pac_url(),
+                "tun": tun,
+                "proxy_auth": cli.proxy_auth
+            }),
         )?;
+        let _ = emit_resources(initial_resources.resources());
         if let Some(seconds) = cli.run_seconds {
             let stop = stop.clone();
             tokio::spawn(async move {
@@ -345,7 +422,26 @@ async fn serve(
         }
     } else {
         ready(serde_json::Value::Null)?;
-        monitor.await
+        if cli.l3_keepalive {
+            let keepalive = keepalive::run(
+                runtime.clone(),
+                cli.keepalive_data_seconds,
+                cli.keepalive_target,
+                receiver.clone(),
+            );
+            tokio::pin!(monitor);
+            tokio::pin!(keepalive);
+            tokio::select! {
+                result = &mut monitor => {
+                    stop.send_replace(true);
+                    keepalive.await;
+                    result
+                }
+                () = &mut keepalive => monitor.await,
+            }
+        } else {
+            monitor.await
+        }
     }
 }
 
@@ -371,10 +467,16 @@ async fn monitor(
             result = &mut stop => return result.map_err(Into::into),
             _ = health.tick() => {
                 if listeners.is_finished() { return Err("local listener terminated unexpectedly".into()); }
+                let (tx_bytes, rx_bytes) = listeners.traffic_snapshot();
+                let _ = emit("stats", json!({ "tx_bytes": tx_bytes, "rx_bytes": rx_bytes }));
             }
             delivery = events.recv() => match delivery {
                 Some(EventDelivery::Event(event)) if matches!(*event, HermesEvent::SessionInvalidated {..}) => {
                     emit("authentication_required", json!({"action":if cli.tun {"login_and_restart"} else {"replace_session_file"}}))?;
+                }
+                Some(EventDelivery::Event(event)) if matches!(*event, HermesEvent::ResourcePublished {..}) => {
+                    let snapshot = runtime.resources().await;
+                    let _ = emit_resources(snapshot.resources());
                 }
                 Some(EventDelivery::Lagged {skipped}) => {
                     // Proxy connections do not depend on event delivery. A burst

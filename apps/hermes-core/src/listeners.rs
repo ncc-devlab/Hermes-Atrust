@@ -3,7 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atrust_client::AtrustClient;
-use hermes_proxy::{Credentials, DnsServer, Protocol, ProxyConfig, ProxyServer};
+use hermes_proxy::{
+    Credentials, DnsServer, PacServer, PacTargets, Protocol, ProxyConfig, ProxyServer,
+    TrafficCounter,
+};
+use hermes_transport::UnderlayOptions;
 use serde_json::{Value, json};
 
 use crate::cli::Cli;
@@ -25,31 +29,44 @@ pub fn credentials(enabled: bool) -> Result<Option<Credentials>, &'static str> {
 pub struct Listeners {
     socks: Option<ProxyServer>,
     http: Option<ProxyServer>,
+    pac: Option<PacServer>,
     dns: Option<DnsServer>,
+    traffic: Arc<TrafficCounter>,
 }
 
 impl Listeners {
     pub async fn bind(
         client: Arc<AtrustClient>,
         cli: &Cli,
+        underlay: &UnderlayOptions,
         credentials: Option<Credentials>,
     ) -> io::Result<Self> {
-        let dialer = Arc::new(atrust_net::ProxyDialer::new(
+        let mut dialer = atrust_net::ProxyDialer::new(
             client.clone(),
-            Arc::new(atrust_net::AtrustStack::new(client)),
+            Arc::new(atrust_net::AtrustStack::new(client.clone())),
             atrust_net::ResolverConfig {
                 servers: cli.remote_dns.clone(),
                 ..Default::default()
             },
-        ));
+        );
+        if cli.unmatched_direct {
+            dialer = dialer.with_direct_underlay(Arc::new(hermes_transport::SystemUnderlay::new(
+                underlay.clone(),
+            )));
+        }
+        let dialer = Arc::new(dialer);
+        let traffic = Arc::new(TrafficCounter::default());
         let config = ProxyConfig {
             credentials,
+            traffic: Some(traffic.clone()),
             ..Default::default()
         };
         let mut listeners = Self {
             socks: None,
             http: None,
+            pac: None,
             dns: None,
+            traffic,
         };
         let result = async {
             if !cli.no_socks {
@@ -68,6 +85,13 @@ impl Listeners {
                     ProxyServer::bind(cli.http_bind, Protocol::Http, dialer.clone(), config)
                         .await?,
                 );
+            }
+            if let Some(address) = cli.pac_bind {
+                let targets = PacTargets {
+                    http: listeners.http.as_ref().map(ProxyServer::local_addr),
+                    socks5: listeners.socks.as_ref().map(ProxyServer::local_addr),
+                };
+                listeners.pac = Some(PacServer::bind(address, client, targets).await?);
             }
             if let Some(address) = cli.dns_bind {
                 listeners.dns = Some(
@@ -99,9 +123,18 @@ impl Listeners {
         })
     }
 
+    pub fn pac_url(&self) -> Option<String> {
+        self.pac.as_ref().map(PacServer::pac_url)
+    }
+
+    pub fn traffic_snapshot(&self) -> (u64, u64) {
+        self.traffic.snapshot()
+    }
+
     pub fn is_finished(&self) -> bool {
         self.socks.as_ref().is_some_and(ProxyServer::is_finished)
             || self.http.as_ref().is_some_and(ProxyServer::is_finished)
+            || self.pac.as_ref().is_some_and(PacServer::is_finished)
             || self.dns.as_ref().is_some_and(DnsServer::is_finished)
     }
 
@@ -111,6 +144,9 @@ impl Listeners {
             result = result.and(server.shutdown().await);
         }
         if let Some(server) = self.http {
+            result = result.and(server.shutdown().await);
+        }
+        if let Some(server) = self.pac {
             result = result.and(server.shutdown().await);
         }
         if let Some(server) = self.dns {
