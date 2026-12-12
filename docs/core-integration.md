@@ -11,7 +11,7 @@ cargo build --release --locked -p hermes-core
 ./target/release/hermes-core --help
 ./target/release/hermes-core --version
 
-# 默认 SOCKS5 127.0.0.1:1080、HTTP 127.0.0.1:1081
+# 默认 SOCKS5 127.0.0.1:21080、HTTP 127.0.0.1:21081
 ./target/release/hermes-core \
   --host atrust.xidian.edu.cn \
   --session-file /absolute/path/to/session.json \
@@ -61,9 +61,11 @@ TUN 保留默认路由和系统 DNS，扣除本地网络、已有具体路由、
 | `--port PORT` | 网关 HTTPS 端口，默认 `443` |
 | `--session-file PATH` | 必填；现有 `StoredSession` JSON 文件，建议绝对路径 |
 | `--tun[=true\|false]` | 默认 `false`；开启后同时运行 TUN 与启用的监听 |
-| `--socks-bind IP:PORT` | `127.0.0.1:1080`，支持端口 `0` |
-| `--http-bind IP:PORT` | `127.0.0.1:1081`，支持端口 `0` |
+| `--socks-bind IP:PORT` | `127.0.0.1:21080`，支持端口 `0` |
+| `--http-bind IP:PORT` | `127.0.0.1:21081`，支持端口 `0` |
 | `--no-socks` / `--no-http` | 关闭对应监听，不能同时显式设置该监听地址 |
+| `--pac-bind IP:PORT` | 默认关闭；仅允许回环地址，提供实时 `/proxy.pac`，支持端口 `0` |
+| `--unmatched-direct` | 默认关闭；非授权 TCP 目标（非 Fake IP）回退物理网络直连 |
 | `--dns-bind IP:PORT` | 默认关闭；同一地址提供 UDP/TCP DNS，支持端口 `0` |
 | `--remote-dns IPv4:PORT,...` | 默认采用网关策略 DNS；仍需资源授权 |
 | `--proxy-auth` | 从环境读取 SOCKS5/HTTP 凭据；不作用于 DNS |
@@ -108,7 +110,7 @@ export HERMES_LOG='warn'  # 可改 info、debug，或 tracing filter
 公共封套：
 
 ```json
-{"version":1,"event":"ready","pid":12345,"data":{"mode":"proxy","listeners":{"socks5":"127.0.0.1:1080","http":"127.0.0.1:1081","dns":null},"tun":null,"proxy_auth":false}}
+{"version":1,"event":"ready","pid":12345,"data":{"mode":"proxy","listeners":{"socks5":"127.0.0.1:21080","http":"127.0.0.1:21081","dns":null},"pac_url":null,"tun":null,"proxy_auth":false}}
 ```
 
 `version` 是事件协议版本，独立于二进制版本。`pid` 是核心进程 ID。消费者应忽略未知事件和字段，并校验支持的协议版本。
@@ -116,6 +118,7 @@ export HERMES_LOG='warn'  # 可改 info、debug，或 tracing filter
 | 事件 | `data` 与上层处理 |
 | --- | --- |
 | `starting` | `mode: "proxy" \| "tun"`；开始在线初始化 |
+| `progress` | `stage: "session" \| "resources" \| "listeners"`；正在验证会话、加载资源或绑定端口，仅供进度显示 |
 | `config_valid` | `tun`、`session_verified_online: false`；`--check` 成功，随后退出 |
 | `route_plan` | `plan`、`policy_routing`、`dry_run`；TUN 的候选计划，不能当作已安装状态 |
 | `ready` | `mode`、`listeners`、`tun`、`proxy_auth`；所有启用监听绑定成功，TUN 模式还要求网卡和全部路由安装成功 |
@@ -125,7 +128,7 @@ export HERMES_LOG='warn'  # 可改 info、debug，或 tracing filter
 | `restart_required` | `reason: "session_file_changed"`；TUN 检测到会话文件变化，清理后以非零状态退出 |
 | `command_rejected` | `code: "unknown_command"`；标准输入收到无效/未知命令，进程继续运行 |
 | `stopping` | 开始关闭监听；并行 TUN 若已结束，其路由可能已清理 |
-| `error` | `code`、可选 `message`；`invalid_config`、`logger_failed` 或 `runtime_failed` |
+| `error` | `code`、可选 `message`；`invalid_config`、`logger_failed` 或 `runtime_failed`。运行失败可带固定 `reason` 分类，见下文 |
 | `stopped` | `exit_code: 0 \| 1`；运行流程和清理已结束，应继续等待进程实际退出 |
 
 TUN 就绪时 `data.tun` 示例：
@@ -135,6 +138,8 @@ TUN 就绪时 `data.tun` 示例：
 ```
 
 禁用监听的字段为 `null`。绑定通配地址时回报的是监听地址，上层连接时应选择本机可达的地址。`route_plan` 在获取 VIP 之前输出，实际安装时还会排除 VIP；以 `ready` 的 TUN 信息为准。
+
+`error.reason` 是可选的固定类别：`authentication_required`、`gateway_timeout`、`gateway_connect_failed`、`gateway_http_error`、`invalid_gateway_response`、`listener_address_in_use`，或通用 `runtime_failed`。它不包含服务端消息、URL 或凭据。调用方应兼容缺失或未知的类别；不能依赖此分类代替进程退出码。连接失败后应保留错误原因，避免被紧接着的 `stopped` 或进程退出覆盖。
 
 `ready` 证明初始化完成，不证明每个远端业务目标可达，也不保证之后会话持续有效。启动前的失败可能没有 `starting`；配置错误或强制终止可能没有 `stopped`。TUN 资源变化、VIP 变化、链路异常等由 TUN 监控撤路并最终报告 `error`；不能依赖一定先收到 `authentication_required` 或 `restart_required`。**操作系统进程退出状态始终是最终依据。**
 

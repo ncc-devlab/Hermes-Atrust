@@ -4,10 +4,12 @@ Rust aTrust 协议核心及本地代理。面向上层的标准入口是 `hermes
 
 完整参数、进程协议、退出码、会话管理及 Python 托管示例见 [上层对接文档](docs/core-integration.md)。`atrust-probe` 保留为登录和诊断工具。
 
+新的桌面客户端位于 `apps/hermes-desktop`：使用 Tauri 2 + TypeScript，提供纯白大按钮界面、多网关配置、独立 WebView CAS/MFA 登录窗口、认证完成后自动保存会话和核心进程管理；Linux 可原生运行于 Wayland，无需 ChromeDriver。运行、验证与打包见 [Tauri 客户端说明](docs/tauri-desktop.md)。原有 Python/Tk 客户端保留在 `apps/hermes-client`，说明见 [旧版客户端文档](docs/desktop-client.md)。
+
 ## 构建与运行
 
 ```sh
-cargo build --release --locked
+cargo build --release --locked -p hermes-core -p atrust-probe
 ```
 
 先通过现有登录流程保存会话，详见 [西电认证联调说明](docs/xidian-atrust-integration.md)。已有有效会话时：
@@ -18,14 +20,16 @@ cargo build --release --locked
   --insecure-node-tls
 ```
 
-默认监听 SOCKS5 `127.0.0.1:1080`、HTTP `127.0.0.1:1081`。SOCKS5 支持 CONNECT 和 UDP ASSOCIATE，HTTP 支持 CONNECT 及普通 HTTP 请求。未命中服务端资源的目的地会被拒绝。
+默认监听 5 位高位端口 SOCKS5 `127.0.0.1:21080`、HTTP `127.0.0.1:21081`。SOCKS5 支持 CONNECT 和 UDP ASSOCIATE，HTTP 支持 CONNECT 及普通 HTTP 请求。默认仅放行服务端授权资源；启用 `--unmatched-direct` 时对非授权目标回退物理网络直连，启用 `--pac-bind 127.0.0.1:0` 时额外暴露动态 `/proxy.pac` 自动分流脚本。
 
 `--insecure-node-tls` 仅用于西电数据节点的自签证书；网关控制面仍验证 TLS。其他部署按其证书情况选择是否启用。
 
 可选参数：
 
 - `--tun` / `--tun=false`：启用 / 关闭 TUN；默认关闭，开启后仍提供启用的本地代理。
-- `--socks-bind 127.0.0.1:7890 --http-bind 127.0.0.1:7891`：设置代理监听；端口 `0` 自动分配，实际地址通过 `ready` 事件返回。
+- `--socks-bind 127.0.0.1:21080 --http-bind 127.0.0.1:21081`：设置代理监听；端口 `0` 自动分配，实际地址通过 `ready` 事件返回。
+- `--pac-bind 127.0.0.1:0`：在本地回环地址提供动态 `/proxy.pac`，仅授权域名与 IP 段返回本地代理，其余返回 `DIRECT`。
+- `--unmatched-direct`：对未命中授权资源且非 Fake IP 的 TCP 目标走底层网络直连（适合系统代理模式）。
 - `--dns-bind 127.0.0.1:5353`：在同一端口提供 UDP/TCP DNS；域名资源可返回 Fake IP。
 - `--remote-dns 202.117.112.3:53`：覆盖策略提供的 DNS。DNS 目标仍需服务端资源授权，TCP 回退也需对应的 TCP 授权。
 - `--no-http`：只启动 SOCKS5。
