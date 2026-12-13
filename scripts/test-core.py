@@ -22,18 +22,51 @@ import unittest
 
 
 class Gateway(http.server.BaseHTTPRequestHandler):
+    rsa_key_path = None
+    rsa_modulus_hex = ""
+
     def do_GET(self):
-        self.reply()
+        self.reply(b"")
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        self.reply()
+        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.reply(raw)
 
-    def reply(self):
-        if "onlineInfo" in self.path and "invalid" in self.headers.get("Cookie", ""):
-            body = {"code": -1, "msg": "fixture rejected session"}
+    def reply(self, raw_body):
+        cookie = self.headers.get("Cookie", "")
+        set_cookie = None
+        if "passportTokenOnline" in self.path:
+            payload = json.loads(raw_body.decode() or "{}")
+            cipher = bytes.fromhex(payload["passportToken"])
+            plain = subprocess.run(
+                ["openssl", "pkeyutl", "-decrypt", "-inkey", str(self.rsa_key_path),
+                 "-pkeyopt", "rsa_padding_mode:pkcs1"],
+                input=cipher, capture_output=True, check=True,
+            ).stdout.decode()
+            if plain == "valid-passport-token;anti-replay-fixture" and payload.get("deviceId") == "core-device":
+                rotated = "rotated-passport-token" if payload.get("updateToken") else ""
+                body = {"code": 0, "data": {"passportToken": rotated, "nextService": "",
+                        "onlineInfo": {"username": "core-test"}}}
+                set_cookie = "sid=recovered-sid-from-token; Path=/; Secure; HttpOnly"
+            else:
+                body = {"code": 75500200, "message": "invalid passport token"}
+        elif "onlineInfo" in self.path and ("invalid" in cookie or "expired-sid" in cookie):
+            body = {"code": 75500002, "message": "The session is invalid"}
+        elif "authConfig" in self.path and "expired-sid" in cookie:
+            body = {"code": 0, "data": {"isLogin": 0, "security": {"csrfToken": "test"},
+                    "pubKey": self.rsa_modulus_hex, "pubKeyExp": "65537",
+                    "antiReplayRand": "anti-replay-fixture", "authServerInfoList": []}}
+        elif "authConfig" in self.path and "needTicket=1" in self.path and "sid=" not in cookie:
+            body = {"code": 0, "data": {"isLogin": 0, "security": {"csrfToken": "fresh-csrf"},
+                    "pubKey": self.rsa_modulus_hex, "pubKeyExp": "65537",
+                    "antiReplayRand": "anti-replay-fixture",
+                    "authServerInfoList": [{"loginDomain": "fixture-cas", "authType": "cas",
+                                            "authName": "Fixture SSO", "loginUrl": "https://ids.example/?ticket=secret"}]}}
+            set_cookie = "sid=prelogin-sid; Path=/; Secure; HttpOnly"
         elif "authConfig" in self.path:
             body = {"code": 0, "data": {"isLogin": 1, "csrfToken": "test",
+                    "pubKey": self.rsa_modulus_hex, "pubKeyExp": "65537",
+                    "antiReplayRand": "anti-replay-fixture",
                     "authServerInfoList": [{"loginDomain": "fixture-cas", "authType": "cas",
                                             "authName": "Fixture SSO", "loginUrl": "https://ids.example/?ticket=secret"}]}}
         elif "onlineInfo" in self.path:
@@ -46,6 +79,8 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         data = json.dumps(body).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        if set_cookie:
+            self.send_header("Set-Cookie", set_cookie)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -111,6 +146,10 @@ class ContractTests(unittest.TestCase):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
                         "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=localhost"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        mod_out = subprocess.run(["openssl", "rsa", "-in", str(key), "-modulus", "-noout"],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        Gateway.rsa_key_path = key
+        Gateway.rsa_modulus_hex = mod_out.split("=", 1)[1].strip()
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
@@ -288,6 +327,34 @@ class ContractTests(unittest.TestCase):
         core.process.stdin.flush()
         self.assertEqual(core.event("stopped")["exit_code"], 0)
         self.assertEqual(core.process.wait(timeout=5), 0)
+
+    def test_expired_sid_silently_recovers_via_passport_token_and_emits_info_logs(self):
+        expired = copy.deepcopy(self.session)
+        expired["login_method"] = "cas"
+        expired["sid"] = expired["cookies"][0]["value"] = "expired-sid"
+        expired["passport_token"] = "valid-passport-token"
+        expired["client_platform"] = "Linux"
+        self.write_session(expired)
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "HERMES_LOG"}
+        core = self.start(["--socks-bind", "127.0.0.1:0", "--no-http",
+                           "--log-level", "info", "--stdin-control"], clean_env)
+        self.listeners(core)
+        core.process.stdin.write('{"command":"shutdown"}\n')
+        core.process.stdin.flush()
+        self.assertEqual(core.event("stopped")["exit_code"], 0)
+        self.assertEqual(core.process.wait(timeout=5), 0)
+
+        persisted = json.loads(self.path.read_text())
+        self.assertEqual(persisted["sid"], "recovered-sid-from-token")
+        self.assertEqual(persisted["passport_token"], "rotated-passport-token")
+        self.assertEqual(persisted["device_id"], "core-device")
+
+        stderr_text = "".join(core.errors)
+        self.assertIn("30 天免密凭证", stderr_text)
+        self.assertNotIn("valid-passport-token", stderr_text)
+        self.assertNotIn("rotated-passport-token", stderr_text)
+        self.assertNotIn("recovered-sid-from-token", stderr_text)
 
 
 if __name__ == "__main__":

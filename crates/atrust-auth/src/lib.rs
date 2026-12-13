@@ -16,7 +16,10 @@ mod store;
 
 pub use auth_config::{AuthConfigOptions, AuthConfiguration, AuthInfo, LoginState};
 pub use cas::{CasCallbackCredential, CasChallenge, CasError, CasExchange, parse_portal_ticket};
-pub use client::{AuthClient, AuthError, SESSION_INVALID_CODE};
+pub use client::{
+    AuthClient, AuthError, PASSPORT_TOKEN_LIFETIME_MS, PassportTokenExchange,
+    PassportTokenOnlineOutcome, SESSION_INVALID_CODE, SESSION_TIMEOUT_CODE,
+};
 pub use material::{
     MaterialError, SessionMaterial, SessionMaterialLog, SidCookieSource, extract_sid_from_cookies,
     generate_provisional_sign_key,

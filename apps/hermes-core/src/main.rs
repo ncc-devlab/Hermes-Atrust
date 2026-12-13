@@ -7,13 +7,15 @@ mod tun;
 
 use std::hash::{Hash, Hasher};
 use std::io;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use atrust_auth::{
-    AuthClient, AuthConfigOptions, AuthConfiguration, SessionMaterial, StoredSession,
+    AuthClient, AuthConfigOptions, AuthConfiguration, AuthProtocolProfile, LoginMethod, LoginState,
+    PASSPORT_TOKEN_LIFETIME_MS, SessionMaterial, StoredSession, extract_sid_from_cookies,
 };
 use atrust_client::{AtrustClient, AtrustClientConfig, EventDelivery, HermesEvent};
 use clap::Parser;
@@ -51,7 +53,13 @@ async fn main() -> ExitCode {
         eprintln!("{error}");
         return ExitCode::from(2);
     }
+    let default_filter = cli
+        .log_level
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "warn".to_owned());
     let logger = hermes_logging::LoggerConfig {
+        default_filter,
         format: if cli.json_logs {
             hermes_logging::LogFormat::Json
         } else {
@@ -108,6 +116,40 @@ fn tls(insecure: bool) -> TlsPolicy {
     }
 }
 
+fn unix_now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+}
+
+fn can_persist_session_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(file_meta), Ok(proc_meta)) =
+            (std::fs::metadata(path), std::fs::metadata("/proc/self"))
+        {
+            // Avoid clobbering a desktop user's 0600 session file with root
+            // ownership when TUN mode runs under pkexec.
+            if proc_meta.uid() == 0 && file_meta.uid() != 0 {
+                return false;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    true
+}
+
+fn auth_profile_for(stored: &StoredSession) -> AuthProtocolProfile {
+    stored
+        .client_platform
+        .as_deref()
+        .map(AuthProtocolProfile::for_platform)
+        .unwrap_or_else(AuthProtocolProfile::for_current_os)
+}
+
 fn load_session(path: &Path, endpoint: &GatewayEndpoint) -> Result<StoredSession, Error> {
     let stored = StoredSession::load(path)?;
     stored.ensure_gateway(endpoint)?;
@@ -115,25 +157,255 @@ fn load_session(path: &Path, endpoint: &GatewayEndpoint) -> Result<StoredSession
     Ok(stored)
 }
 
-async fn restore(
+struct RestoredSession {
+    auth: Arc<AuthClient>,
+    configuration: AuthConfiguration,
+    material: SessionMaterial,
+    seen: Option<u64>,
+}
+
+async fn verify_cookie_session(
     auth: &AuthClient,
     transport: &ReqwestTransport,
     endpoint: &GatewayEndpoint,
-    path: &Path,
-) -> Result<(AuthConfiguration, SessionMaterial), Error> {
-    let stored = load_session(path, endpoint)?;
-    transport.import_gateway_cookies(
-        &url::Url::parse(&format!("https://{endpoint}/"))?,
-        &stored.gateway_cookies(),
-    )?;
+    stored: &StoredSession,
+) -> Result<(AuthConfiguration, String), atrust_auth::AuthError> {
+    let origin = url::Url::parse(&format!("https://{endpoint}/"))
+        .map_err(atrust_auth::AuthError::InvalidUrl)?;
+    transport
+        .import_gateway_cookies(&origin, &stored.gateway_cookies())
+        .map_err(atrust_auth::AuthError::Transport)?;
     let configuration = auth
         .auth_config(AuthConfigOptions {
             modified: true,
             need_ticket: false,
         })
         .await?;
-    auth.online_info(&configuration).await?;
-    Ok((configuration, stored.to_material()?))
+    if configuration.login_state != LoginState::LoggedIn {
+        return Err(atrust_auth::AuthError::MissingOnlineUsername);
+    }
+    let username = auth.online_info(&configuration).await?;
+    Ok((configuration, username))
+}
+
+fn should_attempt_passport_recovery(error: &atrust_auth::AuthError) -> bool {
+    error.is_session_invalid()
+        || matches!(
+            error,
+            atrust_auth::AuthError::AuthenticationRejected { .. }
+                | atrust_auth::AuthError::MissingOnlineUsername
+        )
+}
+
+async fn recover_with_passport_token(
+    endpoint: &GatewayEndpoint,
+    path: &Path,
+    stored: &StoredSession,
+    transport_config: &ReqwestTransportConfig,
+    underlay: &UnderlayOptions,
+    pins: &[(String, Vec<SocketAddr>)],
+) -> Result<RestoredSession, Error> {
+    let Some(token) = stored.passport_token_secret()? else {
+        return Err("stored session has no passportToken for silent recovery".into());
+    };
+    let old_material = stored.to_material()?;
+    let can_persist = can_persist_session_file(path);
+    let profile = auth_profile_for(stored);
+    let fresh_transport = Arc::new(ReqwestTransport::new_with_pinned_underlay(
+        transport_config,
+        underlay,
+        pins,
+    )?);
+    let fresh_auth = Arc::new(AuthClient::with_profile(
+        endpoint.clone(),
+        fresh_transport.clone(),
+        profile.clone(),
+    ));
+    let pre_config = fresh_auth
+        .auth_config(AuthConfigOptions {
+            modified: false,
+            need_ticket: true,
+        })
+        .await?;
+    // Rotate the token only when we can safely persist the new token to disk.
+    let outcome = fresh_auth
+        .passport_token_online(&pre_config, &token, &old_material.device_id, can_persist)
+        .await?;
+    let configuration = fresh_auth
+        .auth_config(AuthConfigOptions {
+            modified: true,
+            need_ticket: false,
+        })
+        .await?;
+    let username = match fresh_auth.online_info(&configuration).await {
+        Ok(name) => name,
+        Err(error) => {
+            if let Some(fallback) = outcome.username.or_else(|| stored.username.clone()) {
+                fallback
+            } else {
+                return Err(error.into());
+            }
+        }
+    };
+    let origin = url::Url::parse(&format!("https://{endpoint}/"))?;
+    let live_cookies = fresh_transport.session_cookies(&origin);
+    let source = extract_sid_from_cookies(&live_cookies)?;
+    let preserved_key = (!old_material.sign_key_provisional).then_some(old_material.sign_key);
+    let mut new_material = SessionMaterial::from_cookie_sid(
+        &source.value,
+        source.cookie_name,
+        source.sid_sig_present,
+        old_material.device_id,
+        Some(username),
+        preserved_key,
+    )?;
+    if old_material.sign_key_provisional {
+        let existing_key = stored.to_material()?.sign_key;
+        new_material = SessionMaterial::from_parts(
+            new_material.sid,
+            new_material.device_id,
+            new_material.connection_id,
+            existing_key,
+            new_material.username,
+            true,
+            new_material.sid_cookie_name,
+            new_material.sid_sig_present,
+        );
+    }
+    let effective_token = outcome.passport_token.unwrap_or(token);
+    let expires_ms = unix_now_ms() + PASSPORT_TOKEN_LIFETIME_MS;
+    let updated = StoredSession::capture(
+        endpoint,
+        stored.login_method,
+        stored.login_domain.clone(),
+        &live_cookies,
+        &new_material,
+    )
+    .with_passport_token(&effective_token, expires_ms, profile.platform);
+    let seen = if can_persist {
+        if let Err(error) = updated.save(path) {
+            tracing::warn!(%error, "免密续期成功，但写入会话文件失败，本次连接将继续使用内存新会话");
+            fingerprint(path).ok()
+        } else {
+            fingerprint(path).ok()
+        }
+    } else {
+        tracing::info!("当前以提权子进程运行，已在内存中完成免密会话恢复并保留原会话文件属主");
+        fingerprint(path).ok()
+    };
+    tracing::info!(
+        gateway = %endpoint,
+        platform = profile.platform,
+        persisted = can_persist,
+        "已通过 30 天免密凭证自动恢复网关登录会话"
+    );
+    Ok(RestoredSession {
+        auth: fresh_auth,
+        configuration,
+        material: new_material,
+        seen,
+    })
+}
+
+async fn restore_or_recover(
+    endpoint: &GatewayEndpoint,
+    path: &Path,
+    transport_config: &ReqwestTransportConfig,
+    underlay: &UnderlayOptions,
+    pins: &[(String, Vec<SocketAddr>)],
+) -> Result<RestoredSession, Error> {
+    let mut stored = load_session(path, endpoint)?;
+    let mut seen = fingerprint(path).ok();
+    let profile = auth_profile_for(&stored);
+    let transport = Arc::new(ReqwestTransport::new_with_pinned_underlay(
+        transport_config,
+        underlay,
+        pins,
+    )?);
+    let auth = Arc::new(AuthClient::with_profile(
+        endpoint.clone(),
+        transport.clone(),
+        profile.clone(),
+    ));
+    match verify_cookie_session(&auth, &transport, endpoint, &stored).await {
+        Ok((configuration, username)) => {
+            let mut material = stored.to_material()?;
+            if material.username.is_none() {
+                material.username = Some(username);
+            }
+            if stored.passport_token.is_none()
+                && stored.login_method == LoginMethod::Cas
+                && can_persist_session_file(path)
+            {
+                match auth
+                    .passport_token_exchange(&configuration, &material.device_id)
+                    .await
+                {
+                    Ok(exchanged) => {
+                        let expires_ms = unix_now_ms() + PASSPORT_TOKEN_LIFETIME_MS;
+                        stored = stored.with_passport_token(
+                            &exchanged.passport_token,
+                            expires_ms,
+                            profile.platform,
+                        );
+                        if stored.save(path).is_ok() {
+                            seen = fingerprint(path).ok();
+                            tracing::info!(
+                                gateway = %endpoint,
+                                "已为当前有效会话自动获取并持久化 30 天免密续期凭证"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            gateway = %endpoint,
+                            %error,
+                            "当前网关或策略未签发 passportToken，保留 SID 会话"
+                        );
+                    }
+                }
+            }
+            tracing::info!(
+                gateway = %endpoint,
+                passport_token_ready = stored.passport_token.is_some(),
+                "网关登录会话验证通过"
+            );
+            Ok(RestoredSession {
+                auth,
+                configuration,
+                material,
+                seen,
+            })
+        }
+        Err(error) => {
+            if stored.passport_token.is_some() && should_attempt_passport_recovery(&error) {
+                tracing::info!(
+                    gateway = %endpoint,
+                    "已保存的 SID 会话已过期，正在尝试使用 30 天免密凭证静默续期…"
+                );
+                match recover_with_passport_token(
+                    endpoint,
+                    path,
+                    &stored,
+                    transport_config,
+                    underlay,
+                    pins,
+                )
+                .await
+                {
+                    Ok(recovered) => return Ok(recovered),
+                    Err(recover_error) => {
+                        tracing::warn!(
+                            gateway = %endpoint,
+                            %recover_error,
+                            "30 天免密凭证静默续期未通过，需重新进行网页登录"
+                        );
+                    }
+                }
+            }
+            Err(error.into())
+        }
+    }
 }
 
 fn fingerprint(path: &Path) -> io::Result<u64> {
@@ -162,7 +434,12 @@ async fn run(
         "starting",
         json!({"mode":if cli.tun {"tun"} else {"proxy"}}),
     )?;
-    let seen = fingerprint(path).ok();
+    tracing::info!(
+        gateway = %endpoint,
+        mode = if cli.tun { "tun" } else { "proxy" },
+        l3_keepalive = cli.l3_keepalive,
+        "核心正在启动连接"
+    );
     let underlay = UnderlayOptions {
         local_address: cli.bind_address,
         interface: cli.bind_interface.clone(),
@@ -184,14 +461,13 @@ async fn run(
     } else {
         vec![]
     };
-    let transport = Arc::new(ReqwestTransport::new_with_pinned_underlay(
-        &transport_config,
-        &underlay,
-        &pins,
-    )?);
-    let auth = Arc::new(AuthClient::new(endpoint.clone(), transport.clone()));
     emit("progress", json!({"stage":"session"}))?;
-    let (configuration, material) = restore(&auth, &transport, &endpoint, path).await?;
+    let RestoredSession {
+        auth,
+        configuration,
+        material,
+        seen,
+    } = restore_or_recover(&endpoint, path, &transport_config, &underlay, &pins).await?;
     let config = AtrustClientConfig::new(endpoint.clone(), tls(cli.insecure_node_tls))
         .with_underlay(Arc::new(hermes_transport::SystemUnderlay::new(
             underlay.clone(),
@@ -345,12 +621,29 @@ async fn serve(
 ) -> Result<(), Error> {
     let initial_resources = runtime.resources().await;
     let ready = |tun: serde_json::Value| -> io::Result<()> {
+        let addrs = listeners.addresses();
+        let pac = listeners.pac_url();
+        tracing::info!(
+            mode = if cli.tun { "tun" } else { "proxy" },
+            socks5 = addrs
+                .get("socks5")
+                .and_then(|v| v.as_str())
+                .unwrap_or("disabled"),
+            http = addrs
+                .get("http")
+                .and_then(|v| v.as_str())
+                .unwrap_or("disabled"),
+            pac_url = pac.as_deref().unwrap_or("disabled"),
+            ip_resources = initial_resources.resources().ip_resources.len(),
+            domain_resources = initial_resources.resources().domain_resources.len(),
+            "核心服务已就绪并开始转发授权流量"
+        );
         emit(
             "ready",
             json!({
                 "mode": if cli.tun { "tun" } else { "proxy" },
-                "listeners": listeners.addresses(),
-                "pac_url": listeners.pac_url(),
+                "listeners": addrs,
+                "pac_url": pac,
                 "tun": tun,
                 "proxy_auth": cli.proxy_auth
             }),
@@ -445,6 +738,37 @@ async fn serve(
     }
 }
 
+async fn try_live_passport_recovery(
+    cli: &Cli,
+    runtime: &Arc<AtrustClient>,
+    endpoint: &GatewayEndpoint,
+    transport_config: &ReqwestTransportConfig,
+    underlay: &UnderlayOptions,
+) -> Result<Option<u64>, Error> {
+    let path = cli.session_file.as_deref().expect("session path");
+    let stored = load_session(path, endpoint)?;
+    if stored.passport_token.is_none() {
+        return Err("no passportToken persisted for live silent renewal".into());
+    }
+    tracing::info!(
+        gateway = %endpoint,
+        "检测到运行期会话到期，正在使用 30 天免密凭证自动续期…"
+    );
+    let recovered =
+        recover_with_passport_token(endpoint, path, &stored, transport_config, underlay, &[])
+            .await?;
+    if !cli.tun {
+        runtime
+            .replace_session(recovered.auth, recovered.configuration, recovered.material)
+            .await?;
+        tracing::info!(
+            gateway = %endpoint,
+            "免密会话热切换完成，代理与隧道连接将继续保持在线"
+        );
+    }
+    Ok(recovered.seen)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn monitor(
     cli: &Cli,
@@ -471,24 +795,108 @@ async fn monitor(
                 let _ = emit("stats", json!({ "tx_bytes": tx_bytes, "rx_bytes": rx_bytes }));
             }
             delivery = events.recv() => match delivery {
-                Some(EventDelivery::Event(event)) if matches!(*event, HermesEvent::SessionInvalidated {..}) => {
-                    emit("authentication_required", json!({"action":if cli.tun {"login_and_restart"} else {"replace_session_file"}}))?;
-                }
-                Some(EventDelivery::Event(event)) if matches!(*event, HermesEvent::ResourcePublished {..}) => {
-                    let snapshot = runtime.resources().await;
-                    let _ = emit_resources(snapshot.resources());
-                }
+                Some(EventDelivery::Event(event)) => match &*event {
+                    HermesEvent::SessionInvalidated { reason } => {
+                        tracing::warn!(%reason, "网关通知当前 SID 会话已失效");
+                        let recovery = tokio::select! {
+                            result = &mut stop => return result.map_err(Into::into),
+                            result = try_live_passport_recovery(
+                                cli,
+                                &runtime,
+                                endpoint,
+                                transport_config,
+                                underlay,
+                            ) => result,
+                        };
+                        match recovery {
+                            Ok(next_seen) => {
+                                seen = next_seen;
+                                if cli.tun {
+                                    emit("restart_required", json!({"reason":"session_renewed_restart"}))?;
+                                    return Err("TUN session renewed via passportToken; restart required".into());
+                                }
+                                emit("session_reloaded", json!({"source":"passport_token"}))?;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "运行期免密自动续期未成功，需要用户重新登录");
+                                emit("authentication_required", json!({"action":if cli.tun {"login_and_restart"} else {"replace_session_file"}}))?;
+                            }
+                        }
+                    }
+                    HermesEvent::ResourcePublished { generation, ip_resources, domain_resources, node_groups } => {
+                        tracing::info!(
+                            generation,
+                            ip_resources,
+                            domain_resources,
+                            node_groups,
+                            "已刷新网关授权资源表"
+                        );
+                        let snapshot = runtime.resources().await;
+                        let _ = emit_resources(snapshot.resources());
+                    }
+                    HermesEvent::L3SessionEstablished { node_group_id, node_host, node_port, vip } => {
+                        tracing::info!(
+                            node_group = %node_group_id,
+                            node = %format!("{node_host}:{node_port}"),
+                            %vip,
+                            "L3 隧道会话已建立"
+                        );
+                    }
+                    HermesEvent::L3VipChanged { node_group_id, previous, current } => {
+                        tracing::warn!(
+                            node_group = %node_group_id,
+                            %previous,
+                            %current,
+                            "L3 虚拟 IP 已变更"
+                        );
+                    }
+                    HermesEvent::L3Reconnecting { node_group_id, reason, remaining_retries } => {
+                        tracing::warn!(
+                            node_group = %node_group_id,
+                            reason,
+                            remaining_retries,
+                            "L3 隧道连接中断，正在尝试重连"
+                        );
+                    }
+                    HermesEvent::ResourceRefreshFailed { consecutive_failures, error, .. } => {
+                        tracing::warn!(
+                            consecutive_failures,
+                            %error,
+                            "网关授权资源定时刷新失败，暂继续使用上一版资源缓存"
+                        );
+                    }
+                    _ => {}
+                },
                 Some(EventDelivery::Lagged {skipped}) => {
                     // Proxy connections do not depend on event delivery. A burst
                     // of flow diagnostics must not terminate a healthy service.
                     // TUN independently enforces its stricter event contract.
                     tracing::warn!(skipped, "core event observer lagged");
                     if runtime.check_session().await.is_err() {
-                        emit("authentication_required", json!({"action":if cli.tun {"login_and_restart"} else {"replace_session_file"}}))?;
+                        match try_live_passport_recovery(
+                            cli,
+                            &runtime,
+                            endpoint,
+                            transport_config,
+                            underlay,
+                        )
+                        .await
+                        {
+                            Ok(next_seen) => {
+                                seen = next_seen;
+                                if cli.tun {
+                                    emit("restart_required", json!({"reason":"session_renewed_restart"}))?;
+                                    return Err("TUN session renewed via passportToken; restart required".into());
+                                }
+                                emit("session_reloaded", json!({"source":"passport_token"}))?;
+                            }
+                            Err(_) => {
+                                emit("authentication_required", json!({"action":if cli.tun {"login_and_restart"} else {"replace_session_file"}}))?;
+                            }
+                        }
                     }
                 }
                 None => return Err("core lifecycle event stream closed".into()),
-                _ => {}
             },
             _ = poll.tick(), if cli.session_poll_seconds != 0 => {
                 let path = cli.session_file.as_deref().expect("session path");
@@ -500,18 +908,31 @@ async fn monitor(
                     return Err("TUN session file changed; restart with new session".into());
                 }
                 let replacement = async {
-                    let transport = Arc::new(ReqwestTransport::new_with_underlay(transport_config, underlay)?);
-                    let auth = Arc::new(AuthClient::new(endpoint.clone(), transport.clone()));
-                    let (configuration, material) = restore(&auth, &transport, endpoint, path).await?;
-                    runtime.replace_session(auth, configuration, material).await?;
-                    Ok::<_, Error>(())
+                    let restored = restore_or_recover(
+                        endpoint,
+                        path,
+                        transport_config,
+                        underlay,
+                        &[],
+                    )
+                    .await?;
+                    runtime
+                        .replace_session(restored.auth, restored.configuration, restored.material)
+                        .await?;
+                    Ok::<_, Error>(restored.seen)
                 };
                 let result = tokio::select! {
                     result = &mut stop => return result.map_err(Into::into),
                     result = replacement => result,
                 };
                 match result {
-                    Ok(()) => emit("session_reloaded", json!({}))?,
+                    Ok(next_seen) => {
+                        if let Some(updated_seen) = next_seen {
+                            seen = Some(updated_seen);
+                        }
+                        tracing::info!("检测到会话文件更新，已完成热加载");
+                        emit("session_reloaded", json!({}))?;
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "session reload rejected; retaining current session");
                         emit("session_reload_rejected", json!({"code":"invalid_session"}))?;

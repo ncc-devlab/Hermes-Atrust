@@ -5493,6 +5493,9 @@ mod tests {
             sign_key_hex: "11".repeat(32),
             sign_key_provisional: false,
             username: Some("stored-user".to_owned()),
+            passport_token: None,
+            passport_token_expires_unix_ms: None,
+            client_platform: None,
         };
 
         let b0 =

@@ -47,8 +47,14 @@ pub async fn run(
             result = runtime.connect_node_group(&node_group_id) => match result {
                 Ok(session) => session,
                 Err(ClientError::AuthenticationRequired) => {
-                    tracing::warn!(event = "core.l3_keepalive.auth_required");
-                    return;
+                    tracing::warn!(
+                        event = "core.l3_keepalive.auth_required",
+                        "L3 保活检测到会话过期，等待主循环免密续期或关闭"
+                    );
+                    tokio::select! {
+                        _ = &mut stop => return,
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -131,8 +137,11 @@ pub async fn run(
                             );
                         }
                         Err(ClientError::AuthenticationRequired) => {
-                            tracing::warn!(event = "core.l3_keepalive.auth_required");
-                            return;
+                            tracing::warn!(
+                                event = "core.l3_keepalive.auth_required",
+                                "L3 保活发包时会话过期，等待主循环免密续期后重连"
+                            );
+                            break;
                         }
                         Err(error) => {
                             tracing::warn!(
@@ -269,7 +278,12 @@ mod tests {
 
     #[test]
     fn syn_packet_has_valid_ipv4_and_tcp_headers() {
-        let packet = build_tcp_syn(Ipv4Addr::new(10, 0, 0, 2), 50000, Ipv4Addr::new(10, 1, 2, 3), 443);
+        let packet = build_tcp_syn(
+            Ipv4Addr::new(10, 0, 0, 2),
+            50000,
+            Ipv4Addr::new(10, 1, 2, 3),
+            443,
+        );
         assert_eq!(packet.len(), 40);
         assert_eq!(packet[0], 0x45);
         assert_eq!(packet[9], 6);

@@ -72,6 +72,15 @@ pub struct StoredSession {
     pub sign_key_hex: String,
     pub sign_key_provisional: bool,
     pub username: Option<String>,
+    /// Optional 30-day offline/silent-relogin token (`passportTokenExchange`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passport_token: Option<String>,
+    /// Estimated client-side expiration timestamp in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passport_token_expires_unix_ms: Option<u128>,
+    /// Exact `platform` (`Linux`, `Windows`, `Mac`) bound when exchanging `passport_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_platform: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -117,6 +126,15 @@ impl std::fmt::Debug for StoredSession {
             .field("sign_key_hex", &"[REDACTED]")
             .field("sign_key_provisional", &self.sign_key_provisional)
             .field("username", &"[REDACTED]")
+            .field(
+                "passport_token",
+                &self.passport_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "passport_token_expires_unix_ms",
+                &self.passport_token_expires_unix_ms,
+            )
+            .field("client_platform", &self.client_platform)
             .finish()
     }
 }
@@ -175,6 +193,40 @@ impl StoredSession {
             sign_key_hex: material.sign_key.to_hex_lower(),
             sign_key_provisional: material.sign_key_provisional,
             username: material.username.clone(),
+            passport_token: None,
+            passport_token_expires_unix_ms: None,
+            client_platform: None,
+        }
+    }
+
+    /// Attaches a 30-day silent-relogin `passportToken` and its bound client platform.
+    #[must_use]
+    pub fn with_passport_token(
+        mut self,
+        passport_token: &SecretString,
+        expires_unix_ms: u128,
+        client_platform: impl Into<String>,
+    ) -> Self {
+        self.passport_token = Some(passport_token.expose().to_owned());
+        self.passport_token_expires_unix_ms = Some(expires_unix_ms);
+        self.client_platform = Some(client_platform.into());
+        self
+    }
+
+    /// Clears a rejected or expired `passportToken` without touching the rest of the record.
+    pub fn clear_passport_token(&mut self) {
+        self.passport_token = None;
+        self.passport_token_expires_unix_ms = None;
+    }
+
+    /// Returns the persisted `passportToken` as a secret if present and non-empty.
+    pub fn passport_token_secret(&self) -> Result<Option<SecretString>, SessionStoreError> {
+        match self.passport_token.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => SecretString::new(raw.to_owned())
+                .map(Some)
+                .map_err(MaterialError::Secret)
+                .map_err(SessionStoreError::from),
+            _ => Ok(None),
         }
     }
 
@@ -419,13 +471,15 @@ mod tests {
     #[test]
     fn debug_redacts_stored_session_secrets() {
         let gateway = GatewayEndpoint::new("gateway.test", 443).unwrap();
+        let token = SecretString::new("passport-uuid-secret").unwrap();
         let session = StoredSession::capture(
             &gateway,
             LoginMethod::Cas,
             Some("cas-domain".to_owned()),
             &[cookie("sid", "cookie-secret")],
             &material(),
-        );
+        )
+        .with_passport_token(&token, 1_900_000_000_000, "Linux");
 
         let debug = format!("{session:?}");
         assert!(debug.contains("[REDACTED]"));
@@ -435,9 +489,14 @@ mod tests {
             "device-abc",
             "aabbccdd",
             "student",
+            "passport-uuid-secret",
         ] {
             assert!(!debug.contains(secret), "debug leaked {secret}");
         }
+        assert_eq!(
+            session.passport_token_secret().unwrap().unwrap().expose(),
+            "passport-uuid-secret"
+        );
     }
     #[test]
     fn replacing_a_session_is_atomic_and_owner_only() {

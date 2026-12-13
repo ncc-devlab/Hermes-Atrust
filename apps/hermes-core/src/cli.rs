@@ -89,6 +89,9 @@ pub struct Cli {
     pub keepalive_target: Option<SocketAddrV4>,
     #[arg(long)]
     pub json_logs: bool,
+    /// Fallback tracing filter expression when HERMES_LOG is not set (e.g. info, debug).
+    #[arg(long)]
+    pub log_level: Option<String>,
     #[arg(long)]
     pub log_file: Option<PathBuf>,
     #[command(subcommand)]

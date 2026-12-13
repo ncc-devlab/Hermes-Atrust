@@ -7,6 +7,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use hermes_model::{DeviceId, GatewayEndpoint, SecretString};
 use hermes_transport::{HttpMethod, HttpRequest, HttpTransport, HttpTransportError};
 use rand::Rng as _;
+use rsa::pkcs1v15::Pkcs1v15Encrypt;
+use rsa::rand_core::OsRng;
+use rsa::{BigUint, RsaPublicKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -43,6 +46,10 @@ impl fmt::Debug for AuthClient {
 impl AuthClient {
     pub fn gateway(&self) -> &GatewayEndpoint {
         &self.endpoint
+    }
+
+    pub fn profile(&self) -> &AuthProtocolProfile {
+        &self.profile
     }
 
     pub fn new(endpoint: GatewayEndpoint, transport: Arc<dyn HttpTransport>) -> Self {
@@ -307,6 +314,183 @@ impl AuthClient {
         self.append_shared_query(&mut url);
         let body = to_wire_json(&SessionIdExchangeRequest {
             sid_ticket: sid_ticket.expose(),
+        })?;
+        let mut request = HttpRequest {
+            method: HttpMethod::Post,
+            url,
+            headers: Vec::new(),
+            body,
+        };
+        self.append_auth_headers(&mut request, configuration, false);
+        let response = self.transport.execute(request).await?;
+        if !response.is_success() {
+            return Err(AuthError::UnexpectedStatus(response.status));
+        }
+        let envelope: BusinessEnvelope<serde_json::Value> =
+            serde_json::from_slice(&response.body).map_err(AuthError::InvalidSessionResponse)?;
+        if envelope.code != 0 {
+            return Err(AuthError::AuthenticationRejected {
+                code: envelope.code,
+                message: envelope.message,
+            });
+        }
+        Ok(())
+    }
+
+    /// Exchanges an active PC client (`SDPClient`) login session for a 30-day
+    /// silent-relogin `passportToken`.
+    pub async fn passport_token_exchange(
+        &self,
+        configuration: &AuthConfiguration,
+        device_id: &DeviceId,
+    ) -> Result<PassportTokenExchange, AuthError> {
+        let mut url = self.endpoint_url("/passport/v1/security/passportTokenExchange")?;
+        self.append_shared_query(&mut url);
+        let body = to_wire_json(&PassportTokenExchangeRequest {
+            device_id: device_id.as_str(),
+        })?;
+        let mut request = HttpRequest {
+            method: HttpMethod::Post,
+            url,
+            headers: Vec::new(),
+            body,
+        };
+        self.append_auth_headers(&mut request, configuration, false);
+        debug!(
+            event = "atrust.passport_token_exchange.request",
+            host = self.endpoint.host(),
+            platform = self.profile.platform
+        );
+        let response = self.transport.execute(request).await?;
+        if !response.is_success() {
+            return Err(AuthError::UnexpectedStatus(response.status));
+        }
+        let envelope: BusinessEnvelope<PassportTokenExchangeData> =
+            serde_json::from_slice(&response.body).map_err(AuthError::InvalidSessionResponse)?;
+        if envelope.code != 0 {
+            return Err(AuthError::AuthenticationRejected {
+                code: envelope.code,
+                message: envelope.message,
+            });
+        }
+        if envelope.data.passport_token.is_empty() {
+            return Err(AuthError::MissingPassportToken);
+        }
+        let passport_token = SecretString::new(envelope.data.passport_token)
+            .expect("non-empty passportToken is valid secret material");
+        debug!(
+            event = "atrust.passport_token_exchange.complete",
+            host = self.endpoint.host()
+        );
+        Ok(PassportTokenExchange {
+            passport_token,
+            username: (!envelope.data.username.is_empty()).then_some(envelope.data.username),
+            domain: (!envelope.data.domain.is_empty()).then_some(envelope.data.domain),
+        })
+    }
+
+    /// Silently establishes a new gateway `sid` session using a persisted 30-day
+    /// `passportToken` (`RSA-PKCS1v15("<passportToken>;<antiReplayRand>")`).
+    ///
+    /// Callers must pass an `AuthConfiguration` fetched on a clean cookie jar
+    /// (with `need_ticket = true`) and matching the `platform` used during
+    /// [`Self::passport_token_exchange`]. When `update_token` is `true`, the
+    /// server rotates the stored token and extends its 30-day window.
+    pub async fn passport_token_online(
+        &self,
+        configuration: &AuthConfiguration,
+        passport_token: &SecretString,
+        device_id: &DeviceId,
+        update_token: bool,
+    ) -> Result<PassportTokenOnlineOutcome, AuthError> {
+        let encrypted_token = encrypt_passport_token(configuration, passport_token)?;
+        let environment = to_wire_json(&DeviceEnvironment {
+            device_id: device_id.as_str(),
+        })?;
+        let mut url = self.endpoint_url("/passport/v1/auth/passportTokenOnline")?;
+        self.append_shared_query(&mut url);
+        let body = to_wire_json(&PassportTokenOnlineRequest {
+            passport_token: &encrypted_token,
+            device_id: device_id.as_str(),
+            update_token,
+        })?;
+        let mut request = HttpRequest {
+            method: HttpMethod::Post,
+            url,
+            headers: Vec::new(),
+            body,
+        };
+        self.append_auth_headers(&mut request, configuration, false);
+        request
+            .headers
+            .push(("x-sdp-env".to_owned(), BASE64.encode(environment)));
+        debug!(
+            event = "atrust.passport_token_online.request",
+            host = self.endpoint.host(),
+            platform = self.profile.platform,
+            update_token
+        );
+        let response = self.transport.execute(request).await?;
+        if !response.is_success() {
+            return Err(AuthError::UnexpectedStatus(response.status));
+        }
+        let envelope: BusinessEnvelope<PassportTokenOnlineData> =
+            serde_json::from_slice(&response.body).map_err(AuthError::InvalidSessionResponse)?;
+        if envelope.code != 0 {
+            return Err(AuthError::AuthenticationRejected {
+                code: envelope.code,
+                message: envelope.message,
+            });
+        }
+        let rotated = if envelope.data.passport_token.is_empty() {
+            None
+        } else {
+            Some(
+                SecretString::new(envelope.data.passport_token)
+                    .expect("non-empty rotated passportToken is valid secret material"),
+            )
+        };
+        if !envelope.data.next_service.is_empty() {
+            if envelope.data.next_service == "auth/authCheck" {
+                let step = self.auth_check(configuration).await?;
+                if !step.is_complete() {
+                    return Err(AuthError::PassportTokenSecondaryAuthRequired(step.service));
+                }
+            } else {
+                return Err(AuthError::PassportTokenSecondaryAuthRequired(
+                    envelope.data.next_service,
+                ));
+            }
+        }
+        let username = envelope
+            .data
+            .online_info
+            .and_then(|info| (!info.username.is_empty()).then_some(info.username))
+            .or_else(|| (!envelope.data.username.is_empty()).then_some(envelope.data.username));
+        debug!(
+            event = "atrust.passport_token_online.complete",
+            host = self.endpoint.host(),
+            token_rotated = rotated.is_some()
+        );
+        Ok(PassportTokenOnlineOutcome {
+            passport_token: rotated,
+            username,
+        })
+    }
+
+    /// Explicitly logs out the active gateway session while renewing the
+    /// persisted `passportToken`'s 30-day lifetime on the server.
+    pub async fn passport_token_offline(
+        &self,
+        configuration: &AuthConfiguration,
+        passport_token: &SecretString,
+        device_id: &DeviceId,
+    ) -> Result<(), AuthError> {
+        let mut url = self.endpoint_url("/passport/v1/public/passportTokenOffline")?;
+        self.append_shared_query(&mut url);
+        let body = to_wire_json(&PassportTokenOfflineRequest {
+            passport_token: passport_token.expose(),
+            device_id: device_id.as_str(),
         })?;
         let mut request = HttpRequest {
             method: HttpMethod::Post,
@@ -664,6 +848,87 @@ struct SessionIdExchangeRequest<'a> {
     sid_ticket: &'a str,
 }
 
+#[derive(Debug)]
+pub struct PassportTokenExchange {
+    pub passport_token: SecretString,
+    pub username: Option<String>,
+    pub domain: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct PassportTokenOnlineOutcome {
+    pub passport_token: Option<SecretString>,
+    pub username: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PassportTokenExchangeRequest<'a> {
+    device_id: &'a str,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PassportTokenExchangeData {
+    #[serde(default)]
+    passport_token: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    domain: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PassportTokenOnlineRequest<'a> {
+    passport_token: &'a str,
+    device_id: &'a str,
+    update_token: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PassportTokenOnlineData {
+    #[serde(default)]
+    passport_token: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    next_service: String,
+    #[serde(default)]
+    online_info: Option<OnlineInfoData>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PassportTokenOfflineRequest<'a> {
+    passport_token: &'a str,
+    device_id: &'a str,
+}
+
+fn encrypt_passport_token(
+    configuration: &AuthConfiguration,
+    passport_token: &SecretString,
+) -> Result<String, PasswordError> {
+    let modulus = BigUint::parse_bytes(configuration.public_key.as_bytes(), 16)
+        .ok_or(PasswordError::InvalidPublicKey)?;
+    let exponent = configuration
+        .public_key_exponent
+        .parse::<u64>()
+        .map(BigUint::from)
+        .map_err(|_| PasswordError::InvalidPublicKeyExponent)?;
+    let public_key = RsaPublicKey::new(modulus, exponent).map_err(PasswordError::InvalidRsaKey)?;
+    let plaintext = format!(
+        "{};{}",
+        passport_token.expose(),
+        configuration.anti_replay_random
+    );
+    let encrypted = public_key
+        .encrypt(&mut OsRng, Pkcs1v15Encrypt, plaintext.as_bytes())
+        .map_err(PasswordError::Encrypt)?;
+    Ok(hex::encode(encrypted))
+}
+
 fn random_trace_id() -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut rng = rand::rng();
@@ -712,6 +977,10 @@ pub enum AuthError {
     MissingPortalTicket,
     #[error("aTrust ticketExchange did not return a sidTicket")]
     MissingSidTicket,
+    #[error("aTrust passportTokenExchange did not return a passportToken")]
+    MissingPassportToken,
+    #[error("aTrust passportTokenOnline requires interactive authentication step {0}")]
+    PassportTokenSecondaryAuthRequired(String),
     #[error("aTrust returned an invalid session response: {0}")]
     InvalidSessionResponse(#[source] serde_json::Error),
     #[error("aTrust onlineInfo did not return a username")]
@@ -719,6 +988,12 @@ pub enum AuthError {
     #[error("failed to parse clientResource: {0}")]
     Resource(#[from] ResourceError),
 }
+
+/// Default server-side lifetime for a PC `passportToken` (30 days in milliseconds).
+pub const PASSPORT_TOKEN_LIFETIME_MS: u128 = 30 * 24 * 60 * 60 * 1000;
+
+/// aTrust business code for a session that reached its timeout threshold.
+pub const SESSION_TIMEOUT_CODE: i64 = 75_500_001;
 
 /// aTrust business code for a session the gateway no longer recognises.
 ///
@@ -741,7 +1016,9 @@ impl AuthError {
     pub fn is_session_invalid(&self) -> bool {
         match self {
             Self::AuthenticationRejected { code, .. }
-            | Self::Resource(ResourceError::Rejected { code, .. }) => *code == SESSION_INVALID_CODE,
+            | Self::Resource(ResourceError::Rejected { code, .. }) => {
+                matches!(*code, SESSION_TIMEOUT_CODE | SESSION_INVALID_CODE)
+            }
             _ => false,
         }
     }
@@ -1351,5 +1628,79 @@ mod tests {
                 "/passport/v1/user/onlineInfo".to_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn passport_token_exchange_and_online_encrypt_semicolon_delimited_payload() {
+        let mut rng = rsa::rand_core::OsRng;
+        let private_key = RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let public_key = RsaPublicKey::from(&private_key);
+        let mut config = session_configuration();
+        config.public_key = hex::encode_upper(public_key.n().to_bytes_be());
+        config.public_key_exponent = public_key.e().to_string();
+        config.anti_replay_random = "anti-replay-99".to_owned();
+
+        let (exchange_client, exchange_transport) = client_with_response(
+            br#"{"code":0,"message":"OK","data":{"username":"student","domain":"cas","passportToken":"uuid-token-1"}}"#,
+        );
+        let device_id = DeviceId::new("device-xyz").unwrap();
+        let exchanged = exchange_client
+            .passport_token_exchange(&config, &device_id)
+            .await
+            .unwrap();
+        assert_eq!(exchanged.passport_token.expose(), "uuid-token-1");
+        assert_eq!(exchanged.username.as_deref(), Some("student"));
+        {
+            let requests = exchange_transport.requests.lock().unwrap();
+            assert_eq!(
+                requests[0].url.path(),
+                "/passport/v1/security/passportTokenExchange"
+            );
+            let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            assert_eq!(body["deviceId"], "device-xyz");
+        }
+
+        let (online_client, online_transport) = client_with_response(
+            br#"{"code":0,"message":"OK","data":{"passportToken":"uuid-token-2","nextService":"","onlineInfo":{"username":"student"}}}"#,
+        );
+        let outcome = online_client
+            .passport_token_online(&config, &exchanged.passport_token, &device_id, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.passport_token.as_ref().map(SecretString::expose),
+            Some("uuid-token-2")
+        );
+        assert_eq!(outcome.username.as_deref(), Some("student"));
+
+        let requests = online_transport.requests.lock().unwrap();
+        assert_eq!(
+            requests[0].url.path(),
+            "/passport/v1/auth/passportTokenOnline"
+        );
+        assert!(requests[0].headers.iter().any(|(k, _)| k == "x-sdp-env"));
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["deviceId"], "device-xyz");
+        assert_eq!(body["updateToken"], true);
+        let cipher_bytes = hex::decode(body["passportToken"].as_str().unwrap()).unwrap();
+        let decrypted = private_key.decrypt(Pkcs1v15Encrypt, &cipher_bytes).unwrap();
+        assert_eq!(
+            String::from_utf8(decrypted).unwrap(),
+            "uuid-token-1;anti-replay-99"
+        );
+    }
+
+    #[test]
+    fn recognizes_both_session_timeout_and_session_invalid_codes() {
+        let timeout = AuthError::AuthenticationRejected {
+            code: SESSION_TIMEOUT_CODE,
+            message: "Session timed out".into(),
+        };
+        let invalid = AuthError::AuthenticationRejected {
+            code: SESSION_INVALID_CODE,
+            message: "The session is invalid".into(),
+        };
+        assert!(timeout.is_session_invalid());
+        assert!(invalid.is_session_invalid());
     }
 }
