@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Only the bundled main UI can call desktop commands.",
+  "windows": ["main"],
+  "permissions": ["core:default", "allow-desktop"]
+}

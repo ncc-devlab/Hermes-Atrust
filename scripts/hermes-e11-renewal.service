@@ -1,0 +1,21 @@
+# Template: replace @HERMES_REPO@ with the absolute checkout path before installation.
+[Unit]
+Description=Hermes E11 existing-session authConfig renewal experiment
+Documentation=file:@HERMES_REPO@/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@HERMES_REPO@
+ExecStart=/usr/bin/systemd-inhibit --what=sleep --mode=block --who=Hermes-E11 --why=Keep_E11_timeline_monotonic @HERMES_REPO@/scripts/e11-unattended-renewal.sh
+Restart=no
+TimeoutStartSec=infinity
+KillMode=mixed
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hermes-e11
+
+[Install]
+WantedBy=default.target

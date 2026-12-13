@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-desktop"
+description = "Manage Hermes profiles, interactive login and the proxy core."
+commands.allow = ["load_profiles", "save_profiles", "discover", "start_login", "finish_login", "cancel_login", "start_core", "stop_core", "status", "get_logs", "clear_logs", "app_info", "open_repo_url"]
