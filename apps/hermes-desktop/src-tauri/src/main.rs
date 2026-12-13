@@ -192,8 +192,13 @@ fn get_logs(
     since_id: Option<u64>,
 ) -> Result<Vec<LogEntry>> {
     main_only(&window)?;
-    let since = since_id.unwrap_or(0);
+    let requested = since_id.unwrap_or(0);
     let inner = state.inner.lock().unwrap();
+    let since = if requested > inner.next_log_id {
+        0
+    } else {
+        requested
+    };
     Ok(inner
         .logs
         .iter()
@@ -261,11 +266,19 @@ async fn discover(
     main_only(&window)?;
     let _guard = state.gate.lock().await;
     state.ensure_idle()?;
-    state.log("info", "auth", format!("正在读取网关登录域：{}", profile.address.trim()));
+    state.log(
+        "info",
+        "auth",
+        format!("正在读取网关登录域：{}", profile.address.trim()),
+    );
     state.message("discovering", "正在读取网关登录方式…");
     let result = auth::discover(&profile).await;
     match &result {
-        Ok(methods) => state.log("info", "auth", format!("已发现 {} 个登录方式", methods.len())),
+        Ok(methods) => state.log(
+            "info",
+            "auth",
+            format!("已发现 {} 个登录方式", methods.len()),
+        ),
         Err(err) => state.log("error", "auth", format!("读取登录域失败：{err}")),
     }
     state.message(
@@ -289,7 +302,11 @@ async fn start_login(
     main_only(&window)?;
     let _guard = state.gate.lock().await;
     state.ensure_idle()?;
-    state.log("info", "auth", format!("打开网页登录窗口（{}）", profile.address.trim()));
+    state.log(
+        "info",
+        "auth",
+        format!("打开网页登录窗口（{}）", profile.address.trim()),
+    );
     let result = auth::start(&app, &state, profile).await;
     if let Err(message) = &result {
         state.log("error", "auth", format!("启动网页登录失败：{message}"));

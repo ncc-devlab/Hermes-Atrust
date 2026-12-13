@@ -534,7 +534,11 @@ async function refreshLogs() {
     const hadError = Boolean(logError);
     logError = '';
     if (incoming.length > 0) {
-      logs.push(...incoming);
+      if (incoming[0].id <= lastLogId) {
+        logs = [...incoming];
+      } else {
+        logs.push(...incoming);
+      }
       if (logs.length > 500) {
         logs = logs.slice(-500);
       }

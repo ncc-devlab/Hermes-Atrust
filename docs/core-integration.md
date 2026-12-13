@@ -83,6 +83,10 @@ TUN 保留默认路由和系统 DNS，扣除本地网络、已有具体路由、
 | `--include CIDR,...` | TUN 资源范围的交集，不扩大授权 |
 | `--exclude CIDR,...` | TUN 额外保护范围 |
 | `--mtu N` | TUN MTU，默认 `1400`，范围 `576..1400` |
+| `--l3-keepalive` | 代理模式下维持后台 441 IPTUN 会话以触发服务端会话与 VIP 续期 |
+| `--keepalive-data-seconds N` | 后台 L3 保活发送最小授权 TCP SYN 探测包的间隔秒数，默认 `1800`（`0` 仅发心跳） |
+| `--keepalive-target IPv4:PORT` | 可选；显式指定后台 L3 保活的已授权目标地址 |
+| `--log-level FILTER` | 当未设置 `HERMES_LOG` 环境变量时的默认日志级别/过滤表达式（默认 `warn`；`pkexec` 提权场景建议显式传 `info`） |
 | `--json-logs` | stderr 中 tracing 日志采用 JSON；TUN 组件仍可能写人类可读诊断 |
 | `--log-file PATH` | 额外追加 tracing 日志，不是生命周期事件文件 |
 | `--help` / `--version` | 输出帮助/版本并以 `0` 退出 |
@@ -205,7 +209,9 @@ finally:
 
 ## 登录、会话文件与热接管
 
-登录由上层完成，核心不索取密码、不弹浏览器、不自动执行 MFA。当前会话格式沿用 `atrust_auth::StoredSession` version 1，包含网关归属、Cookie、SID、DeviceID、ConnectionID、SignKey 等；推荐使用该类型的 `capture` / `save` 或现有登录工具生成，不手工拼装。登录入口见 [西电联调说明](xidian-atrust-integration.md)。
+登录由上层完成，核心不索取密码、不弹浏览器、不自动执行 MFA。当前会话格式沿用 `atrust_auth::StoredSession` version 1（向后兼容可选字段 `passport_token`、`passport_token_expires_unix_ms`、`client_platform`），包含网关归属、Cookie、SID、DeviceID、ConnectionID、SignKey 及可选的 30 天免密令牌；推荐使用该类型的 `capture` / `save` 或现有登录工具生成，不手工拼装。登录入口见 [西电联调说明](xidian-atrust-integration.md)。
+
+当已保存的 `sid` 因无流量超时、达到在线时长上限（`onlineDuration` / 16h）或跨天停机而失效（`75500001` / `75500002`）时，若会话文件内含有有效的 `passport_token`，核心会在启动阶段及代理运行期自动通过 `passportTokenOnline` 静默换发新 `sid`、滚动刷新 30 天有效期并在代理模式下完成运行时无感热切换；仅当免密令牌不可用或亦已失效时才上报 `authentication_required`。
 
 上层写入新会话时，用同目录临时文件及原子替换，保持当前用户可读的权限。Rust `StoredSession::save` 已实现 Unix 0600 和 Windows 当前用户受保护 ACL。
 

@@ -121,6 +121,29 @@ fn infer_stderr_level(line: &str) -> &'static str {
     }
 }
 
+/// Strips redundant RFC3339 timestamp + level prefixes emitted by `tracing`
+/// (e.g. `2026-12-13T08:54:01.123456Z  INFO `) because the UI already renders
+/// dedicated timestamp and level badges.
+fn clean_tracing_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    if bytes.len() > 21
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && let Some((ts, rest)) = line.split_once(' ')
+        && ts.ends_with('Z')
+    {
+        let rest = rest.trim_start();
+        for prefix in ["ERROR ", "WARN ", "INFO ", "DEBUG ", "TRACE "] {
+            if let Some(body) = rest.strip_prefix(prefix) {
+                return body.trim_start().to_owned();
+            }
+        }
+        return rest.to_owned();
+    }
+    line.to_owned()
+}
+
 fn start_with_binary(state: &AppState, profile: Profile, binary: PathBuf) -> Result<()> {
     profile.verify_session(&state.directory)?;
     let endpoint = profile.endpoint()?;
@@ -145,6 +168,8 @@ fn start_with_binary(state: &AppState, profile: Profile, binary: PathBuf) -> Res
         format!("127.0.0.1:{}", profile.http_port),
         "--http-timeout-seconds".into(),
         "120".into(),
+        "--log-level".into(),
+        "info".into(),
     ];
     if options.auto_proxy {
         args.extend([
@@ -234,7 +259,7 @@ fn start_with_binary(state: &AppState, profile: Profile, binary: PathBuf) -> Res
                     let cleaned = strip_ansi(raw.trim());
                     if !cleaned.is_empty() {
                         let level = infer_stderr_level(&cleaned);
-                        stderr_state.log(level, "core", cleaned);
+                        stderr_state.log(level, "core", clean_tracing_line(&cleaned));
                     }
                 }
             }
@@ -290,7 +315,10 @@ fn start_with_binary(state: &AppState, profile: Profile, binary: PathBuf) -> Res
         let exit_log = if success {
             ("info", "核心进程已正常退出，连接已停止".to_owned())
         } else if pkexec_cancelled {
-            ("warn", "管理员授权已取消或未通过，TUN 路由未启动".to_owned())
+            (
+                "warn",
+                "管理员授权已取消或未通过，TUN 路由未启动".to_owned(),
+            )
         } else {
             (
                 "error",
@@ -513,9 +541,7 @@ fn apply_event(state: &AppState, options: LaunchOptions, event: CoreEvent) -> Re
             let msg = match event.data.get("reason").and_then(|value| value.as_str()) {
                 Some("authentication_required") => "会话已失效或 MFA 未完成，请重新网页登录",
                 Some("gateway_timeout") => "网关请求超时，请检查网络后重试",
-                Some("gateway_connect_failed") => {
-                    "无法连接网关，请检查网络、系统代理和证书信任"
-                }
+                Some("gateway_connect_failed") => "无法连接网关，请检查网络、系统代理和证书信任",
                 Some("gateway_http_error") => "网关返回 HTTP 错误，请检查网关地址与服务状态",
                 Some("invalid_gateway_response") => "网关响应格式异常，请检查网关地址",
                 Some("listener_address_in_use") => {
@@ -537,7 +563,33 @@ fn apply_event(state: &AppState, options: LaunchOptions, event: CoreEvent) -> Re
             log_item = Some(("error", msg.into()));
         }
         "restart_required" => {
+            if event.data.get("reason").and_then(|v| v.as_str()) == Some("session_renewed_restart")
+            {
+                return Err("TUN 会话已通过免密凭证自动续期，请点击重新连接生效".into());
+            }
             return Err("连接已断开，请重新连接".into());
+        }
+        "session_reloaded" => {
+            let msg = if event.data.get("source").and_then(|v| v.as_str()) == Some("passport_token")
+            {
+                "检测到原会话到期，已通过 30 天免密凭证自动续期并无感切换"
+            } else {
+                "已热加载更新后的网关登录会话"
+            };
+            log_item = Some(("info", msg.into()));
+        }
+        "route_plan" => {
+            if let Some(count) = event
+                .data
+                .pointer("/plan/routes")
+                .and_then(|v| v.as_array())
+                .map(Vec::len)
+            {
+                log_item = Some((
+                    "info",
+                    format!("已生成 TUN 分流路由计划（共 {count} 条网段）"),
+                ));
+            }
         }
         "session_reload_rejected" => {
             inner.core_error = true;
@@ -768,17 +820,46 @@ mod tests {
         });
         let inner = state.inner.lock().unwrap();
         assert!(
-            inner
-                .logs
-                .iter()
-                .any(|e| e.source == "core" && e.level == "warn" && e.message == "WARN tunnel retry")
+            inner.logs.iter().any(|e| e.source == "core"
+                && e.level == "warn"
+                && e.message == "WARN tunnel retry")
         );
+        assert!(
+            inner.logs.iter().any(|e| e.source == "core"
+                && e.level == "error"
+                && e.message == "ERROR dial failed")
+        );
+        assert!(inner.logs.iter().any(|e| e.source == "desktop"));
+    }
+
+    #[test]
+    fn cleans_tracing_timestamp_prefix_and_records_silent_session_reload() {
+        assert_eq!(
+            clean_tracing_line("2026-12-13T08:54:01.123456Z  INFO hermes_core: 核心已就绪"),
+            "hermes_core: 核心已就绪"
+        );
+        assert_eq!(clean_tracing_line("WARN tunnel retry"), "WARN tunnel retry");
+
+        let (_directory, state, _profile, _binary) = fixture("exit 0");
+        let reloaded: CoreEvent = serde_json::from_str(
+            r#"{"version":1,"event":"session_reloaded","data":{"source":"passport_token"}}"#,
+        )
+        .unwrap();
+        apply_event(
+            &state,
+            LaunchOptions {
+                auto_proxy: false,
+                enable_tun: false,
+            },
+            reloaded,
+        )
+        .unwrap();
+        let inner = state.inner.lock().unwrap();
         assert!(
             inner
                 .logs
                 .iter()
-                .any(|e| e.source == "core" && e.level == "error" && e.message == "ERROR dial failed")
+                .any(|e| e.message.contains("30 天免密凭证自动续期"))
         );
-        assert!(inner.logs.iter().any(|e| e.source == "desktop"));
     }
 }

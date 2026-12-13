@@ -10,6 +10,10 @@ fn main() {
             "start_core",
             "stop_core",
             "status",
+            "get_logs",
+            "clear_logs",
+            "app_info",
+            "open_repo_url",
         ]),
     ))
     .expect("build desktop manifest");
